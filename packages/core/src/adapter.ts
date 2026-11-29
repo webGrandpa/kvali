@@ -56,8 +56,22 @@ export interface Adapter {
   poll(ctx: AdapterContext): Promise<AgentSession[]>;
   /** The account's plan limits as of the last poll, for agents that report them. */
   limits?(ctx: AdapterContext): AgentLimits | undefined;
+  /**
+   * The folders the agent writes its sessions into. Where the system can watch a whole folder
+   * (macOS, Windows), Kvali does, and looks again the moment something in it changes.
+   */
+  watchRoots?(ctx: AdapterContext): string[];
+  /** Something under a watched folder changed: `file` is its path, when the system says which. */
+  changed?(file: string | undefined): void;
   dispose?(): void;
 }
+
+/**
+ * How soon after a change in a watched folder an adapter looks for new sessions again, where it
+ * would otherwise look every few seconds. Only a file that could be a session it does not follow
+ * yet counts as such a change.
+ */
+export const SOON_MS = 250;
 
 export interface Candidate {
   path: string;
@@ -80,18 +94,26 @@ export abstract class JsonlSessionAdapter<S> implements Adapter {
   protected discoveryIntervalMs = 5_000;
   private readonly tracked = new Map<string, Tracked<S>>();
   private lastDiscovery = 0;
+  /** A file it does not follow yet changed in a watched folder: look for sessions at once. */
+  private soon = false;
 
   protected abstract discover(ctx: AdapterContext): Promise<Candidate[]>;
   protected abstract createState(path: string): S;
   protected abstract onRecord(state: S, record: unknown, ctx: AdapterContext): void;
   protected abstract toSession(state: S, ctx: AdapterContext): AgentSession | undefined;
+  changed(file: string | undefined): void {
+    // A followed file is read at the next poll anyway.
+    if (!file || !this.tracked.has(file)) this.soon = true;
+  }
+
   /** Optional hook to read side files (plans, live state) after the transcript was read. */
   protected async afterRead(_state: S, _ctx: AdapterContext, _changed: boolean): Promise<void> {}
 
   async poll(ctx: AdapterContext): Promise<AgentSession[]> {
     const now = ctx.now();
-    if (this.tracked.size === 0 || now - this.lastDiscovery >= this.discoveryIntervalMs) {
+    if (this.tracked.size === 0 || now - this.lastDiscovery >= this.discoveryIntervalMs || (this.soon && now - this.lastDiscovery >= SOON_MS)) {
       this.lastDiscovery = now;
+      this.soon = false;
       const candidates = (await this.discover(ctx))
         .filter((c) => now - c.mtimeMs <= ctx.activeWindowMs)
         .sort((a, b) => b.mtimeMs - a.mtimeMs)

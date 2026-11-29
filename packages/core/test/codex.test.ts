@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
-import { CodexAdapter, codexPrompt } from '../src/adapters/codex.ts';
+import { CodexAdapter, codeCommand, codexPrompt } from '../src/adapters/codex.ts';
 import { progressOf } from '../src/model.ts';
 import { Pricing } from '../src/pricing.ts';
 import { Clock, appendJsonl, engineFor, only, tmpHome, writeJsonl } from './helpers.ts';
@@ -213,4 +213,46 @@ test('codexPrompt: the person\'s words, not the context Codex or the editor put 
   assert.equal(codexPrompt('# Context from my IDE setup:\n\n## Active file: src/a.ts\n\n## My request for Codex:\nFix the login redirect\n'), 'Fix the login redirect');
   assert.equal(codexPrompt('# Context from my IDE setup:\n\n## Open tabs:\n- a.ts'), undefined);
   assert.equal(codexPrompt('   '), undefined);
+});
+
+test('Codex Desktop: pasted files are not the title, and a code cell shows the command it runs', async () => {
+  const home = tmpHome();
+  const clock = new Clock('2026-11-28T09:00:00.000Z');
+  const d = new Date(clock.t);
+  const dir = path.join(home, '.codex', 'sessions', String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'));
+  const file = path.join(dir, `rollout-2026-11-28T09-00-00-${ID}.jsonl`);
+  const line = (offset: number, type: string, payload: unknown) => ({ timestamp: clock.iso(offset), type, payload });
+  const cell = (n: number, input: string) => line(10 + n, 'response_item', { type: 'custom_tool_call', name: 'exec', call_id: `x${n}`, input });
+  writeJsonl(file, [
+    line(0, 'session_meta', { id: ID, cwd: '/work/alltrainers', originator: 'Codex Desktop', source: 'vscode' }),
+    line(1, 'event_msg', { type: 'task_started' }),
+    line(2, 'response_item', {
+      type: 'message',
+      role: 'user',
+      content: [
+        { type: 'input_text', text: '# Files pasted by the user:\n\n## Pasted text 1\nSQLSTATE[08006] connection refused' },
+        { type: 'input_text', text: 'Fix the acceptance tests on staging' },
+      ],
+    }),
+    cell(1, 'const r=await tools.exec_command({cmd:"$x=Get-Content infra/docker/test_api.py | Select-Object -First 20; \\"$x\\"", yield_time_ms:10000}); text(r)'),
+    line(12, 'response_item', { type: 'custom_tool_call_output', call_id: 'x1', output: 'Exit code: 0\nOutput:\nok' }),
+    cell(3, 'const p=load("acceptPS");const cmd=p+String.raw` Edit-AcceptanceFile \'infra/a.ps1\'`;const r=await tools.exec_command({cmd});text(r)'),
+  ]);
+  clock.advance(30_000);
+  const s = await only(engineFor(new CodexAdapter(), home, clock));
+  assert.equal(s.title, 'Fix the acceptance tests on staging');
+  assert.equal(s.activity?.label, 'Shell');
+  assert.equal(s.activity?.detail, "Edit-AcceptanceFile 'infra/a.ps1'");
+  assert.equal(s.recent?.[1]?.detail, '$x=Get-Content infra/docker/test_api.py | Select-Object -First 20; "$x"');
+});
+
+test('codeCommand and codexPrompt read Codex Desktop\'s ways of writing', () => {
+  assert.equal(codeCommand('await tools.exec_command({ cmd: \'pnpm test\' })'), 'pnpm test');
+  assert.equal(codeCommand('await tools.exec_command({ cmd: `docker compose ps` })'), 'docker compose ps');
+  assert.equal(codeCommand('const root="D:\\\\alltrainers"; await tools.exec_command({cmd: "cd " + root})'), 'cd ');
+  assert.equal(codeCommand('const s=String.raw`set -euo pipefail`; await tools.exec_command({cmd: s})'), 'set -euo pipefail');
+  assert.equal(codeCommand('const files = await tools.list_dir({ path: "." })'), undefined);
+  assert.equal(codexPrompt('# Files pasted by the user:\n\n## notes.txt\nabc'), undefined);
+  assert.equal(codexPrompt('# Files mentioned by the user:\n\n## a.ts: src/a.ts'), undefined);
+  assert.equal(codexPrompt('# Files pasted by the user:\n\n## a.txt\nx\n\n## My request for Codex:\nWhy does this fail?'), 'Why does this fail?');
 });

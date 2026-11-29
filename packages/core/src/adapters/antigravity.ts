@@ -15,7 +15,7 @@
  */
 import path from 'node:path';
 import type { Adapter, AdapterContext } from '../adapter.ts';
-import { isolated } from '../adapter.ts';
+import { SOON_MS, isolated } from '../adapter.ts';
 import type { Activity, AgentSession, DailyUsage, TaskItem } from '../model.ts';
 import { progressOf } from '../model.ts';
 import { parseChecklist } from '../util/checklist.ts';
@@ -158,6 +158,8 @@ export class AntigravityAdapter implements Adapter {
 
   private readonly tracked = new Map<string, AgState>();
   private lastDiscovery = 0;
+  /** A conversation it does not follow yet changed in a watched folder: look for sessions at once. */
+  private soon = false;
   private readonly extraBrainDirs: readonly string[];
 
   constructor(extraBrainDirs: readonly string[] = []) {
@@ -169,10 +171,20 @@ export class AntigravityAdapter implements Adapter {
     return [path.join(g, 'antigravity-ide', 'brain'), path.join(g, 'antigravity', 'brain'), ...this.extraBrainDirs];
   }
 
+  watchRoots(ctx: AdapterContext): string[] {
+    return this.brainDirs(ctx);
+  }
+
+  changed(file: string | undefined): void {
+    if (file && [...this.tracked.keys()].some((dir) => file === dir || file.startsWith(dir + path.sep))) return;
+    this.soon = true;
+  }
+
   async poll(ctx: AdapterContext): Promise<AgentSession[]> {
     const now = ctx.now();
-    if (this.tracked.size === 0 || now - this.lastDiscovery >= 5_000) {
+    if (this.tracked.size === 0 || now - this.lastDiscovery >= 5_000 || (this.soon && now - this.lastDiscovery >= SOON_MS)) {
       this.lastDiscovery = now;
+      this.soon = false;
       await this.discover(ctx);
     }
     const out: AgentSession[] = [];

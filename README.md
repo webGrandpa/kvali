@@ -191,6 +191,7 @@ curl -s --noproxy '*' -m 2 -o /dev/null -H 'Content-Type: application/json' --da
 ```
 
 - `packages/core` is editor-agnostic. Each adapter reads its agent's files incrementally (only appended bytes, changed files or changed rows) and produces one normalized `AgentSession` model: status, plan, current activity, tokens, cost, context and limits.
+- It polls every 1.5 s (`kvali.pollIntervalMs`). On macOS and Windows it also watches the folders of Claude Code, Codex, Gemini CLI and Antigravity, so a new session, or one resumed from any day's folder, shows the moment the agent writes it.
 - `packages/vscode` renders the model as a sidebar view, a status bar item and notifications.
 - `packages/cli` renders the same model in a terminal.
 

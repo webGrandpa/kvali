@@ -19,7 +19,7 @@
  */
 import path from 'node:path';
 import type { Adapter, AdapterContext } from '../adapter.ts';
-import { isolated, staleness } from '../adapter.ts';
+import { SOON_MS, isolated, staleness } from '../adapter.ts';
 import type { Activity, AgentSession, DailyUsage, PulsePhase, TaskItem, TaskStatus, TokenUsage } from '../model.ts';
 import { addTokens, emptyTokens, progressOf, totalTokens } from '../model.ts';
 import { findGitRoot, listDir, readJsonSafe, statSafe } from '../util/fs.ts';
@@ -273,6 +273,8 @@ export class ClaudeCodeAdapter implements Adapter {
   private readonly dirCache = new Map<string, { mtimeMs: number; files: { file: string; mtimeMs: number }[] }>();
   private lastDiscovery = 0;
   private lastFullScan = 0;
+  /** A transcript it does not follow yet changed in the watched folder: look for sessions at once. */
+  private soon = false;
   /** The subscription's usage windows, from every session's plugin heartbeat. */
   private readonly limitBook = new LimitBook();
 
@@ -281,10 +283,33 @@ export class ClaudeCodeAdapter implements Adapter {
     return fromEnv || path.join(ctx.home, '.claude');
   }
 
+  /** The watched projects folder, as of the last `watchRoots`. */
+  private projectsDir: string | undefined;
+
+  watchRoots(ctx: AdapterContext): string[] {
+    this.projectsDir = path.join(this.configDir(ctx), 'projects');
+    return [this.projectsDir];
+  }
+
+  changed(file: string | undefined): void {
+    if (file && this.sessions.has(file)) return;
+    if (file && this.projectsDir) {
+      const parent = path.dirname(file);
+      const transcript = file.endsWith('.jsonl') && path.dirname(parent) === this.projectsDir;
+      // Only a transcript in a project's folder, or a new project's folder, can start or resume a
+      // session: subagents' files and tool output deeper down are read with their session.
+      if (!transcript && parent !== this.projectsDir) return;
+    }
+    // A new transcript, or an old one resumed: its folder is listed again even if its mtime stayed.
+    if (file?.endsWith('.jsonl')) this.dirCache.delete(path.dirname(file));
+    this.soon = true;
+  }
+
   async poll(ctx: AdapterContext): Promise<AgentSession[]> {
     const now = ctx.now();
-    if (this.sessions.size === 0 || now - this.lastDiscovery >= 5_000) {
+    if (this.sessions.size === 0 || now - this.lastDiscovery >= 5_000 || (this.soon && now - this.lastDiscovery >= SOON_MS)) {
       this.lastDiscovery = now;
+      this.soon = false;
       await this.discover(ctx);
     }
 

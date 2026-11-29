@@ -122,6 +122,27 @@ function parseArgs(raw: unknown): Record<string, any> {
   }
 }
 
+/** A JavaScript cell that calls Codex's tools (`tools.exec_command(…)`), as Codex Desktop writes them. */
+const CODE_CELL = /\btools\.[A-Za-z_]\w*\s*\(/;
+
+/**
+ * The command a code cell runs, for the card: a `cmd: "…"` it passes to a tool, or else the first
+ * script it writes out with String.raw`…`. Undefined when the command is built some other way.
+ */
+export function codeCommand(js: string): string | undefined {
+  const lit = /\bcmd\s*:\s*(?:(["'])((?:\\[\s\S]|(?!\1)[^\\])*)\1|`([^`]*)`)/.exec(js);
+  if (lit) return lit[3] ?? lit[2]!.replace(/\\[nt]/g, ' ').replace(/\\(["'\\])/g, '$1');
+  const raw = /String\.raw\s*`([^`]*)`/.exec(js);
+  return raw?.[1];
+}
+
+function describeCodeCell(js: string, at: number): Activity {
+  const cmd = summarizeCommand(codeCommand(js));
+  if (/\btools\.(?:exec_command|shell_command|shell|exec|unified_exec)\s*\(/.test(js)) return { kind: 'command', label: 'Shell', detail: cmd, startedAt: at };
+  if (/\btools\.apply_patch\s*\(/.test(js)) return { kind: 'tool', label: 'Editing files', startedAt: at };
+  return { kind: 'tool', label: 'Running code', detail: cmd, startedAt: at };
+}
+
 /** Codex's tools that run a command: `shell` (argv), `shell_command` (one line, PowerShell on Windows), `exec_command`, … */
 const SHELL_TOOLS = /^(?:shell|shell_command|exec_command|exec|unified_exec|container\.exec|local_shell)$/;
 
@@ -149,6 +170,8 @@ export class CodexAdapter extends JsonlSessionAdapter<CodexState> {
   /** Rollouts in older day folders that were written lately: sessions resumed since they began. */
   private resumed: string[] = [];
   private resumedAt = -Infinity;
+  /** Rollouts a watched folder said were written: a session resumed in any day's folder shows at once. */
+  private readonly written = new Set<string>();
 
   limits(ctx: AdapterContext): AgentLimits | undefined {
     const windows = this.limitBook.windows(ctx.now());
@@ -157,6 +180,20 @@ export class CodexAdapter extends JsonlSessionAdapter<CodexState> {
 
   readonly id = 'codex';
   readonly label = 'Codex';
+
+  watchRoots(ctx: AdapterContext): string[] {
+    return [path.join(ctx.env.CODEX_HOME || path.join(ctx.home, '.codex'), 'sessions')];
+  }
+
+  override changed(file: string | undefined): void {
+    // A rollout, or a new day's folder (its first rollout follows); nothing else is written here.
+    if (file && !/^rollout-.*\.jsonl$/.test(path.basename(file)) && /\.[A-Za-z]+$/.test(file)) return;
+    super.changed(file);
+    if (file && /^rollout-.*\.jsonl$/.test(path.basename(file))) {
+      if (this.written.size >= 200) this.written.clear();
+      this.written.add(file);
+    }
+  }
 
   protected async discover(ctx: AdapterContext): Promise<Candidate[]> {
     const home = ctx.env.CODEX_HOME || path.join(ctx.home, '.codex');
@@ -205,10 +242,12 @@ export class CodexAdapter extends JsonlSessionAdapter<CodexState> {
       }
       this.resumed = found;
     }
-    for (const file of this.resumed) {
+    for (const file of [...this.resumed, ...this.written]) {
       if (seen.has(file)) continue;
+      seen.add(file);
       const st = await statSafe(file);
       if (st) out.push({ path: file, mtimeMs: st.mtimeMs });
+      else this.written.delete(file);
     }
     return out;
   }
@@ -427,7 +466,9 @@ export class CodexAdapter extends JsonlSessionAdapter<CodexState> {
         // A freeform tool's input is plain text: for a shell, the command (Codex Desktop runs its commands this way).
         const name = String(p.name ?? 'tool');
         const input = typeof p.input === 'string' ? p.input : undefined;
-        const act = describeCodexCall(name, input !== undefined ? { command: input } : {}, ts);
+        // Codex Desktop runs its tools from short JavaScript cells: `await tools.exec_command({ cmd: "…" })`.
+        const act =
+          input !== undefined && CODE_CELL.test(input) ? describeCodeCell(input, ts) : describeCodexCall(name, input !== undefined ? { command: input } : {}, ts);
         if (typeof p.call_id === 'string') {
           st.open.set(p.call_id, act);
           // Its whole input tells one call from the next, also two long scripts that begin alike.
@@ -472,7 +513,9 @@ export class CodexAdapter extends JsonlSessionAdapter<CodexState> {
         return;
       case 'message':
         if (p.role === 'user') {
-          const said = codexPrompt(contentText(p.content));
+          // Each part on its own: pasted files come as a part of their own, before the request.
+          const parts: unknown[] = Array.isArray(p.content) ? p.content : [p.content];
+          const said = parts.map((c) => codexPrompt(contentText(Array.isArray(c) ? c : [c]))).find((x) => x !== undefined);
           if (said) {
             st.promptTitle ??= firstLine(said, 100);
             st.loops.reset();
@@ -558,7 +601,8 @@ export function codexPrompt(text: string): string | undefined {
   let t = text.trim();
   const req = /^#{1,3}\s*My request for Codex:?[ \t]*$/im.exec(t);
   if (req) t = t.slice(req.index + req[0].length).trim();
-  else if (/^#\s*Context from my IDE setup/i.test(t)) return undefined;
+  // Codex's own headings over what it adds: "# Context from my IDE setup:", "# Files pasted by the user:", …
+  else if (/^#\s*(?:Context from my IDE setup|[^\n]*\bby the user)\b[^\n]*$/im.test(t.split('\n', 1)[0] ?? '')) return undefined;
   if (!t || t.startsWith('<') || /^#\s*AGENTS\.md\b/i.test(t)) return undefined;
   return t;
 }

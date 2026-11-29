@@ -1,3 +1,4 @@
+import { existsSync, watch, type FSWatcher } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Adapter, AdapterContext } from './adapter.ts';
@@ -36,8 +37,20 @@ export interface EngineOptions {
    * places: the extension passes its own editor's, which covers portable installs and remotes.
    */
   extraEditorStorageDirs?: readonly string[];
+  /**
+   * Watch the agents' folders and poll the moment something in them changes. On by default on
+   * macOS and Windows, which watch a whole folder tree natively; elsewhere Kvali only polls.
+   */
+  watch?: boolean;
   log?: (message: string) => void;
 }
+
+/** How long after a change in a watched folder the next poll runs: changes in a burst share one. */
+const KICK_MS = 150;
+/** Polls a change brings on come no closer together than this, however busy an agent is. */
+const KICK_GAP_MS = 400;
+/** How often the watched folders are checked again: a folder an agent creates later gets watched too. */
+const WATCH_SYNC_MS = 30_000;
 
 export function defaultLiveDir(home = os.homedir()): string {
   return path.join(home, '.kvali', 'live');
@@ -167,12 +180,23 @@ export class Engine {
   private lastSignature = '';
   private current: Snapshot = { generatedAt: 0, sessions: [], errors: [] };
   private disabled: Set<AgentId>;
+  private readonly watchFolders: boolean;
+  /** Per adapter and folder (`${id}\n${folder}`). */
+  private readonly watchers = new Map<string, FSWatcher>();
+  /** Folders that could not be watched, said once in the log. */
+  private readonly watchFailed = new Set<string>();
+  private lastWatchSync = -Infinity;
+  private kickTimer: ReturnType<typeof setTimeout> | undefined;
+  /** A change came in while a poll ran: poll again once it is done. */
+  private kickAgain = false;
+  private lastKickAt = -Infinity;
 
   constructor(opts: EngineOptions = {}) {
     const home = opts.home ?? os.homedir();
     this.adapters = opts.adapters ?? createDefaultAdapters(opts);
     this.disabled = new Set(opts.disabled ?? []);
     this.intervalMs = opts.intervalMs ?? 1_500;
+    this.watchFolders = opts.watch ?? (process.platform === 'darwin' || process.platform === 'win32');
     this.ctx = {
       home,
       env: opts.env ?? process.env,
@@ -201,11 +225,13 @@ export class Engine {
     if (opts.disabled) this.disabled = new Set(opts.disabled);
     if (opts.intervalMs) this.intervalMs = opts.intervalMs;
     this.lastSignature = '';
+    this.lastWatchSync = -Infinity;
   }
 
   /** Swaps adapters, e.g. after a setting that changes an adapter's constructor options. */
   setAdapters(adapters: Adapter[]): void {
     for (const a of this.adapters) a.dispose?.();
+    this.closeWatchers();
     this.adapters = adapters;
     this.lastSignature = '';
   }
@@ -225,6 +251,9 @@ export class Engine {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    if (this.kickTimer) clearTimeout(this.kickTimer);
+    this.kickTimer = undefined;
+    this.closeWatchers();
   }
 
   dispose(): void {
@@ -235,6 +264,7 @@ export class Engine {
 
   private async loop(): Promise<void> {
     if (this.stopped) return;
+    if (this.watchFolders) this.syncWatchers();
     try {
       await this.tick();
     } catch (err) {
@@ -283,6 +313,80 @@ export class Engine {
       return this.current;
     } finally {
       this.running = false;
+      if (this.kickAgain) {
+        this.kickAgain = false;
+        this.kick();
+      }
     }
+  }
+
+  /** Polls soon after a change in a watched folder, so a new session shows at once. */
+  private kick(): void {
+    if (this.stopped || this.kickTimer) return;
+    const delay = Math.max(KICK_MS, this.lastKickAt + KICK_GAP_MS - Date.now());
+    this.kickTimer = setTimeout(() => {
+      this.kickTimer = undefined;
+      if (this.stopped) return;
+      if (this.running) {
+        this.kickAgain = true;
+        return;
+      }
+      this.lastKickAt = Date.now();
+      this.tick().catch((err) => this.ctx.log(`tick failed: ${err instanceof Error ? err.message : String(err)}`));
+    }, delay);
+  }
+
+  /** Watches each adapter's folders that exist; one that cannot be watched is only polled, as before. */
+  private syncWatchers(): void {
+    const now = this.ctx.now();
+    if (now - this.lastWatchSync < WATCH_SYNC_MS) return;
+    this.lastWatchSync = now;
+    const want = new Map<string, { adapter: Adapter; root: string }>();
+    for (const a of this.adapters) {
+      if (this.disabled.has(a.id) || !a.watchRoots) continue;
+      let roots: string[] = [];
+      try {
+        roots = a.watchRoots(this.ctx);
+      } catch {
+        // its folders are polled, as before
+      }
+      for (const root of roots) want.set(`${a.id}\n${root}`, { adapter: a, root });
+    }
+    for (const [key, w] of this.watchers) {
+      if (want.has(key)) continue;
+      w.close();
+      this.watchers.delete(key);
+    }
+    for (const [key, { adapter, root }] of want) {
+      if (this.watchers.has(key) || !existsSync(root)) continue;
+      try {
+        const w = watch(root, { recursive: true, persistent: false }, (_event, name) => {
+          const file = name ? path.join(root, String(name)) : undefined;
+          try {
+            adapter.changed?.(file);
+          } catch {
+            // the next poll looks anyway
+          }
+          this.kick();
+        });
+        w.on('error', () => {
+          w.close();
+          this.watchers.delete(key);
+        });
+        this.watchers.set(key, w);
+        this.ctx.log(`[${adapter.id}] watching ${root}`);
+      } catch (err) {
+        if (!this.watchFailed.has(key)) {
+          this.watchFailed.add(key);
+          this.ctx.log(`[${adapter.id}] cannot watch ${root}, polling it: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+  }
+
+  private closeWatchers(): void {
+    for (const w of this.watchers.values()) w.close();
+    this.watchers.clear();
+    this.lastWatchSync = -Infinity;
   }
 }

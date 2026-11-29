@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.10 — 2026-11-29
+
+- **A session shows the moment the agent writes it.** Kvali looked for new sessions every few seconds, and for one resumed in an older day's folder (Codex keeps writing a resumed session where it began) only once a minute. On macOS and Windows it now watches the folders of Claude Code, Codex, Gemini CLI and Antigravity, and looks again as soon as something in them changes: a new or resumed session shows within a moment, and its card follows the agent without waiting for the next poll. Where a folder can't be watched, and on Linux, Kvali polls as before. Its log (Kvali: Show Log) names the folders it watches.
+- **Codex Desktop's cards read as they should.** A thread whose first message carried pasted files was titled "# Files pasted by the user:", the heading Codex Desktop puts over them; the title is now your request. Codex Desktop runs its commands from short pieces of JavaScript (`tools.exec_command({ cmd: … })`), and the card showed the start of that code; it now shows the command itself, such as `Get-Content infra/docker/test_api.py`.
+
 ## 0.7.9 — 2026-11-28
 
 - **Codex Desktop's checks are no longer sessions.** Under "approve for me", Codex Desktop asks a helper thread of its own, its guardian, about each command. Kvali showed every such check as a session: several "Untitled session" cards that sat idle while the real thread worked. They are no longer shown. The thread itself now has its title, from your first message (Codex Desktop writes messages differently from the Codex CLI), and its commands show on the card.

@@ -13,7 +13,7 @@
  */
 import path from 'node:path';
 import type { Adapter, AdapterContext } from '../adapter.ts';
-import { staleness } from '../adapter.ts';
+import { SOON_MS, staleness } from '../adapter.ts';
 import type { Activity, AgentSession, DailyUsage, TaskItem, TaskStatus, TokenUsage } from '../model.ts';
 import { emptyTokens, progressOf } from '../model.ts';
 import { listDir, readTextSafe, statSafe } from '../util/fs.ts';
@@ -110,6 +110,8 @@ export class GeminiCliAdapter implements Adapter {
 
   private readonly tracked = new Map<string, { tail?: JsonlTail; mtimeMs: number; state: GeminiState }>();
   private lastDiscovery = 0;
+  /** A chat it does not follow yet changed in a watched folder: look for sessions at once. */
+  private soon = false;
 
   private roots(ctx: AdapterContext): string[] {
     const homes = [ctx.env.GEMINI_CLI_HOME, ctx.home].filter((h): h is string => !!h);
@@ -121,10 +123,22 @@ export class GeminiCliAdapter implements Adapter {
     return [...out];
   }
 
+  watchRoots(ctx: AdapterContext): string[] {
+    return this.roots(ctx);
+  }
+
+  changed(file: string | undefined): void {
+    if (file && this.tracked.has(file)) return;
+    // Its chats ("…/chats/session-….json"), or a new folder they go into; not its logs and checkpoints.
+    if (file && /\.[A-Za-z]+$/.test(file) && !/^session-.*\.jsonl?$/.test(path.basename(file))) return;
+    this.soon = true;
+  }
+
   async poll(ctx: AdapterContext): Promise<AgentSession[]> {
     const now = ctx.now();
-    if (this.tracked.size === 0 || now - this.lastDiscovery >= 5_000) {
+    if (this.tracked.size === 0 || now - this.lastDiscovery >= 5_000 || (this.soon && now - this.lastDiscovery >= SOON_MS)) {
       this.lastDiscovery = now;
+      this.soon = false;
       await this.discover(ctx);
     }
     const out: AgentSession[] = [];
