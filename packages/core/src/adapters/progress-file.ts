@@ -58,6 +58,10 @@ export class ProgressFileAdapter implements Adapter {
   private readonly cache = new Map<string, { mtimeMs: number; session: AgentSession }>();
   private readonly timers = new Map<string, TaskTimer>();
 
+  searchPaths(ctx: AdapterContext): string[] {
+    return ctx.workspaceRoots.map((root) => path.join(root, '.agents'));
+  }
+
   async poll(ctx: AdapterContext): Promise<AgentSession[]> {
     const files: { file: string; root: string; st: Stats }[] = [];
     for (const root of ctx.workspaceRoots) {

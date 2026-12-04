@@ -63,6 +63,11 @@ export interface Adapter {
   watchRoots?(ctx: AdapterContext): string[];
   /** Something under a watched folder changed: `file` is its path, when the system says which. */
   changed?(file: string | undefined): void;
+  /**
+   * Every folder or file it reads sessions from, for "Can't see your agent?". Without it, its
+   * watched folders.
+   */
+  searchPaths?(ctx: AdapterContext): string[] | Promise<string[]>;
   dispose?(): void;
 }
 

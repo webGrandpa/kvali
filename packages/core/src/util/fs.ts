@@ -27,6 +27,21 @@ export async function readTextSafe(p: string, maxBytes = 4 << 20): Promise<strin
   }
 }
 
+/** The start of a file, at most `maxBytes` of it. */
+export async function readHeadSafe(p: string, maxBytes = 32 << 10): Promise<string | undefined> {
+  let fh: Awaited<ReturnType<typeof fsp.open>> | undefined;
+  try {
+    fh = await fsp.open(p, 'r');
+    const buf = Buffer.alloc(maxBytes);
+    const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    await fh?.close().catch(() => undefined);
+  }
+}
+
 export async function readJsonSafe<T = unknown>(p: string, maxBytes = 4 << 20): Promise<T | undefined> {
   const text = await readTextSafe(p, maxBytes);
   if (text === undefined) return undefined;

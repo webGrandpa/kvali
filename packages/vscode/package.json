@@ -2,7 +2,7 @@
   "name": "kvali",
   "displayName": "Kvali — AI Agent Progress Tracker",
   "description": "One progress bar for all your AI coding agents: plan progress, the current step, usage and alerts on your phone, grouped by project. Local and read-only.",
-  "version": "0.7.10",
+  "version": "0.7.11",
   "publisher": "webgrandpa",
   "author": {
     "name": "Giorgi Khiladze",
@@ -118,6 +118,11 @@
         "category": "Kvali"
       },
       {
+        "command": "kvali.findAgents",
+        "title": "Can't See Your Agent?",
+        "category": "Kvali"
+      },
+      {
         "command": "kvali.reportProblem",
         "title": "Report a Problem",
         "category": "Kvali"
@@ -184,6 +189,11 @@
           "group": "navigation@2"
         },
         {
+          "command": "kvali.phoneSetup",
+          "when": "view == kvali.sessions",
+          "group": "more@0"
+        },
+        {
           "command": "kvali.setup",
           "when": "view == kvali.sessions",
           "group": "more@1"
@@ -194,24 +204,24 @@
           "group": "more@2"
         },
         {
-          "command": "kvali.reportProblem",
+          "command": "kvali.findAgents",
           "when": "view == kvali.sessions",
           "group": "more@3"
         },
         {
-          "command": "kvali.turnOff",
+          "command": "kvali.reportProblem",
           "when": "view == kvali.sessions",
           "group": "more@4"
         },
         {
-          "command": "kvali.phoneSetup",
+          "command": "kvali.turnOff",
           "when": "view == kvali.sessions",
-          "group": "more@0"
+          "group": "more@5"
         },
         {
           "command": "kvali.shareWeek",
           "when": "view == kvali.sessions",
-          "group": "more@5"
+          "group": "more@6"
         }
       ]
     },

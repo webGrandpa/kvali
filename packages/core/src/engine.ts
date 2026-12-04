@@ -11,7 +11,8 @@ import { GeminiCliAdapter } from './adapters/gemini-cli.ts';
 import { KiloCodeAdapter, OpenCodeAdapter } from './adapters/opencode.ts';
 import { ProgressFileAdapter } from './adapters/progress-file.ts';
 import type { AgentLimits } from './limits.ts';
-import type { AgentId, AgentSession, Snapshot } from './model.ts';
+import type { AgentCheck, AgentId, AgentPlace, AgentSession, Snapshot } from './model.ts';
+import { listDir, statSafe } from './util/fs.ts';
 import { STATUS_PRIORITY } from './model.ts';
 import { pathWithin } from './format.ts';
 import { Pricing } from './pricing.ts';
@@ -51,6 +52,33 @@ const KICK_MS = 150;
 const KICK_GAP_MS = 400;
 /** How often the watched folders are checked again: a folder an agent creates later gets watched too. */
 const WATCH_SYNC_MS = 30_000;
+/** An agent with this many changes in its folders over this long, and no session shown, may be missed. */
+const UNSEEN_CHANGES = 10;
+const UNSEEN_WINDOW_MS = 2 * 60_000;
+
+/** The newest file's time in a folder, a few levels down, newest-named folders first, within `cap` entries. */
+async function newestIn(dir: string, depth = 4, cap = 4_000): Promise<number | undefined> {
+  let newest: number | undefined;
+  let seen = 0;
+  let level = [dir];
+  for (let d = 0; d <= depth && level.length; d += 1) {
+    const next: string[] = [];
+    for (const p of level) {
+      const entries = (await listDir(p)).sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+      for (const e of entries) {
+        if ((seen += 1) > cap) return newest;
+        const child = path.join(p, e.name);
+        if (e.isDirectory()) next.push(child);
+        else if (e.isFile()) {
+          const st = await statSafe(child);
+          if (st && (newest === undefined || st.mtimeMs > newest)) newest = st.mtimeMs;
+        }
+      }
+    }
+    level = next;
+  }
+  return newest;
+}
 
 export function defaultLiveDir(home = os.homedir()): string {
   return path.join(home, '.kvali', 'live');
@@ -86,6 +114,8 @@ export function cleanSession(s: AgentSession): AgentSession {
   const trouble = s.trouble && cleanFields(s.trouble, { message: 500 });
   const pulse = s.pulse && cleanFields(s.pulse, { label: 200, detail: 500 });
   const rateLimits = s.rateLimits?.map((w) => cleanFields(w, { label: 40 }));
+  const goal = s.goal && cleanFields(s.goal, { condition: 500, reason: 300 });
+  const runs = s.subagents?.runs.map((r) => cleanFields(r, { label: 200, type: 60 }));
   const changed =
     out !== s ||
     tasks.some((t, i) => t !== s.tasks[i]) ||
@@ -94,7 +124,9 @@ export function cleanSession(s: AgentSession): AgentSession {
     loop !== s.loop ||
     trouble !== s.trouble ||
     pulse !== s.pulse ||
-    (rateLimits !== undefined && rateLimits.some((w, i) => w !== s.rateLimits![i]));
+    (rateLimits !== undefined && rateLimits.some((w, i) => w !== s.rateLimits![i])) ||
+    goal !== s.goal ||
+    (runs !== undefined && runs.some((r, i) => r !== s.subagents!.runs[i]));
   if (!changed) return s;
   return {
     ...out,
@@ -105,6 +137,8 @@ export function cleanSession(s: AgentSession): AgentSession {
     ...(trouble && { trouble }),
     ...(pulse && { pulse }),
     ...(rateLimits && { rateLimits }),
+    ...(goal && { goal }),
+    ...(runs && { subagents: { runs, more: s.subagents!.more } }),
   };
 }
 
@@ -190,6 +224,11 @@ export class Engine {
   /** A change came in while a poll ran: poll again once it is done. */
   private kickAgain = false;
   private lastKickAt = -Infinity;
+  /** When each agent's watched folders last changed (recent ones only). */
+  private readonly changeTimes = new Map<AgentId, number[]>();
+  /** Each agent's sessions at the last tick, for the log. */
+  private readonly lastCounts = new Map<AgentId, number>();
+  private placesLogged = false;
 
   constructor(opts: EngineOptions = {}) {
     const home = opts.home ?? os.homedir();
@@ -265,6 +304,10 @@ export class Engine {
   private async loop(): Promise<void> {
     if (this.stopped) return;
     if (this.watchFolders) this.syncWatchers();
+    if (!this.placesLogged) {
+      this.placesLogged = true;
+      await this.logPlaces();
+    }
     try {
       await this.tick();
     } catch (err) {
@@ -298,10 +341,12 @@ export class Engine {
       const merged = mergeProgressFiles(sessions).map(cleanSession);
       const shown = limits.map(cleanLimits);
       sortSessions(merged);
-      const signature = JSON.stringify([merged, errors, shown]);
+      this.logCounts(merged);
+      const unseen = this.unseen(merged);
+      const signature = JSON.stringify([merged, errors, shown, unseen]);
       if (signature !== this.lastSignature) {
         this.lastSignature = signature;
-        this.current = { generatedAt: this.ctx.now(), sessions: merged, errors, ...(shown.length ? { limits: shown } : {}) };
+        this.current = { generatedAt: this.ctx.now(), sessions: merged, errors, ...(shown.length ? { limits: shown } : {}), ...(unseen.length ? { unseen } : {}) };
         for (const l of this.listeners) {
           try {
             l(this.current);
@@ -367,6 +412,7 @@ export class Engine {
           } catch {
             // the next poll looks anyway
           }
+          this.noteChange(adapter.id);
           this.kick();
         });
         w.on('error', () => {
@@ -382,6 +428,81 @@ export class Engine {
         }
       }
     }
+  }
+
+  /** A change in an agent's watched folders, for `unseen`. */
+  private noteChange(agent: AgentId): void {
+    const now = this.ctx.now();
+    const times = (this.changeTimes.get(agent) ?? []).filter((t) => now - t < UNSEEN_WINDOW_MS);
+    times.push(now);
+    this.changeTimes.set(agent, times.slice(-UNSEEN_CHANGES * 2));
+  }
+
+  /** Agents busy in their folders with none of their sessions shown. */
+  private unseen(sessions: readonly AgentSession[]): { agent: AgentId; label: string }[] {
+    const now = this.ctx.now();
+    return this.adapters
+      .filter((a) => !this.disabled.has(a.id) && (this.changeTimes.get(a.id) ?? []).filter((t) => now - t < UNSEEN_WINDOW_MS).length >= UNSEEN_CHANGES)
+      .filter((a) => !sessions.some((s) => s.agent === a.id))
+      .map((a) => ({ agent: a.id, label: a.label }));
+  }
+
+  /** The log says how many sessions each agent has, when that changes. */
+  private logCounts(sessions: readonly AgentSession[]): void {
+    const counts = new Map<AgentId, number>();
+    for (const s of sessions) counts.set(s.agent, (counts.get(s.agent) ?? 0) + 1);
+    for (const a of this.adapters) {
+      const n = counts.get(a.id) ?? 0;
+      const before = this.lastCounts.get(a.id);
+      if (before !== n && (before !== undefined || n > 0)) this.ctx.log(`[${a.id}] ${n} session${n === 1 ? '' : 's'}`);
+      this.lastCounts.set(a.id, n);
+    }
+  }
+
+  /** Once at the start: where each agent's sessions are looked for. */
+  private async logPlaces(): Promise<void> {
+    for (const a of this.adapters) {
+      if (this.disabled.has(a.id)) continue;
+      try {
+        const paths = (await a.searchPaths?.(this.ctx)) ?? a.watchRoots?.(this.ctx) ?? [];
+        if (paths.length) this.ctx.log(`[${a.id}] looks in ${paths.map((p) => this.tilde(p)).join(', ')}`);
+      } catch {
+        // the check says more
+      }
+    }
+  }
+
+  private tilde(p: string): string {
+    const home = this.ctx.home;
+    return home && (p === home || p.startsWith(home + path.sep)) ? `~${p.slice(home.length)}` : p;
+  }
+
+  /**
+   * "Can't see your agent?": for each agent, where its sessions are looked for, whether those
+   * folders exist, when they were last written, and how many of its sessions Kvali shows.
+   */
+  async check(): Promise<AgentCheck[]> {
+    const out: AgentCheck[] = [];
+    for (const a of this.adapters) {
+      let paths: string[] = [];
+      try {
+        paths = (await a.searchPaths?.(this.ctx)) ?? a.watchRoots?.(this.ctx) ?? [];
+      } catch {
+        paths = [];
+      }
+      const places: AgentPlace[] = [];
+      for (const p of [...new Set(paths)].slice(0, 20)) {
+        const st = await statSafe(p);
+        places.push({
+          path: p,
+          exists: !!st,
+          newestMs: st ? (st.isDirectory() ? await newestIn(p) : st.mtimeMs) : undefined,
+          watched: this.watchers.has(`${a.id}\n${p}`),
+        });
+      }
+      out.push({ agent: a.id, label: a.label, disabled: this.disabled.has(a.id), sessions: this.current.sessions.filter((s) => s.agent === a.id).length, places });
+    }
+    return out;
   }
 
   private closeWatchers(): void {

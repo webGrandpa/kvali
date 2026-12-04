@@ -422,6 +422,10 @@ export class CopilotAdapter extends JsonlSessionAdapter<CopilotState> {
     return ctx.env.COPILOT_HOME || path.join(ctx.home, '.copilot');
   }
 
+  searchPaths(ctx: AdapterContext): string[] {
+    return [path.join(this.root(ctx), 'session-state')];
+  }
+
   protected async discover(ctx: AdapterContext): Promise<Candidate[]> {
     const dir = path.join(this.root(ctx), 'session-state');
     const out: Candidate[] = [];

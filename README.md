@@ -22,11 +22,14 @@ Long agent runs are a black box. You either babysit the chat or keep asking for 
 - **Go to agent**: one click from a card or a notification to the terminal, window or panel the agent runs in.
 - **Stopped at a limit?** The card says which one and when it resets ("Stopped at the 5-hour limit · resets at 19:00"), and **Continue** picks the work up again: at once after the reset, by itself at the reset, or now with another model when the limit is one model's own.
 - **Stuck or working?** Each working agent shows whether it is active, waiting for a long command, retrying after a connection/API error, or silent with nothing running. With the [Claude Code plugin](#claude-code-plugin) this is exact for Claude Code: thinking, writing, running a tool, waiting for you, no data from the API, or closed.
+- **Work in the background counts**: agents, commands and monitors Claude Code left running keep its session "working" until each one ends ("Waiting for 1 background command"), so "finished" comes once, at the real end. A dev server or a watcher, which runs until stopped, doesn't count.
+- **Goals and subagents**: a Claude Code session's `/goal` on its card, with the last check's word on it ("not yet: 2 tests fail") until it is met, and a short report of the subagents of your latest request: what each was asked to do, how it went, its tokens and time.
 - **Needs you**: permission prompts and questions surface in the status bar and as notifications, including OS notifications when the editor is in the background.
 - **On your phone**: each task's progress as one silent notification that every finished step updates, and an alert when an agent needs you, finishes, fails, goes quiet or goes in circles, or a plan limit is about to run out, through the free [ntfy](https://ntfy.sh) app (iPhone and Android), a Telegram bot or a Discord channel, for every agent. See [Phone notifications](#phone-notifications).
 - **Tokens and API value**: per session, per project and per day, with input, output, cache and context usage. API value is what the tokens would cost at list prices (built in for Anthropic models, configurable for others); subscriptions are not billed per token.
 - **Plan limits, with a forecast**: 5-hour and weekly usage of Claude Code (through Kvali's plugin) and Codex subscriptions, and when each runs out at the current pace: "5h 72% · runs out in ~40m".
-- **Every project at once**: sessions are grouped by project; the current workspace comes first.
+- **Every project at once**: sessions are grouped by project. A project with a session that waits for you comes first, then the current workspace. The × on a finished card hides it until it is active again, and **Hide N finished** clears a project's.
+- **Can't see your agent?** One command shows, for each agent, where Kvali looks for its sessions and what it found there, and what to do about it. See [Can't see your agent?](#cant-see-your-agent).
 - **Share your week**: your agents' last seven days as an image to post, counts only. See [Share your week](#share-your-week).
 
 Everything is local and read-only, with no telemetry. Kvali sends nothing anywhere unless you turn on phone notifications, and then only short status lines (agent, project, step, progress), never code or prompts. See [PRIVACY.md](PRIVACY.md).
@@ -38,7 +41,7 @@ Everything is local and read-only, with no telemetry. Kvali sends nothing anywhe
 | **Claude Code** (CLI, VS Code, Desktop) | Tasks / TodoWrite | ✓ | ✓ incl. subagents | ✓ built in | ✓ 5h + weekly, with the plugin¹ | ✓ exact, with the plugin¹ |
 | **Codex** (CLI, IDE, app) | `update_plan` | ✓ | ✓ | via `kvali.pricing` | ✓ 5h + weekly | — |
 | **Gemini CLI** | `write_todos` | ✓ | ✓ | via `kvali.pricing` | — | ✓ |
-| **Antigravity** agent | `task.md` | ✓ | not stored locally | — | — | ✓ |
+| **Antigravity** (the IDE's agent, and the `agy` CLI⁴) | `task.md` | ✓ | ✓ with the CLI, incl. subagents | via `kvali.pricing` | — | ✓ |
 | **GitHub Copilot** (CLI, and VS Code chats on the Copilot CLI runtime²) | `update_todo`, the session's todo table | ✓ | ✓ | ✓ Claude models built in, others via `kvali.pricing` | — | ✓ exact |
 | **Cline** (any VS Code-based editor, standalone, SDK) | focus chain | ✓ | ✓ | ✓ as Cline priced it | — | ✓ |
 | **Roo Code** | `update_todo_list` | ✓ | ✓ | ✓ as Roo Code priced it | — | ✓ |
@@ -49,6 +52,7 @@ Everything is local and read-only, with no telemetry. Kvali sends nothing anywhe
 ¹ Claude Code's transcript does not record permission prompts or plan usage. **Turn on** installs Kvali's Claude Code plugin, which reports them as they happen (see [Claude Code: plugin first, hooks as a fallback](#claude-code-plugin-first-hooks-as-a-fallback)). Without it, everything else still works.
 ² VS Code runs new Copilot chats on the Copilot CLI's runtime by default on the desktop; chats on its older "Local" runtime are saved only about once a minute, so Kvali does not read them yet.
 ³ OpenCode and Kilo Code keep their sessions in SQLite, which Kvali reads with the built-in SQLite of current editors (VS Code 1.10x, Cursor, Windsurf, Antigravity) and of Node 22.13 or later for `kvali`. An open permission prompt is not in the database: Kvali asks OpenCode's local service for it; for Kilo Code it shows questions, and an approval as working.
+⁴ The Antigravity CLI records each model call's tokens, and keeps each conversation's title and run status in `~/.gemini/antigravity/conversation_summaries.db`, which Kvali reads the same way, read-only: the status is exact, not a guess from the time since the last step. A subagent's conversation shows on its parent's card. Versions that record no tokens show none.
 
 Kvali finds Cline and Roo Code in every editor built on VS Code (VS Code, Insiders, VSCodium, Cursor, Windsurf, Antigravity, Trae, Kiro, Positron), in editor profiles and on remote servers (SSH, WSL, containers), with no setup.
 
@@ -98,6 +102,12 @@ Each card has **Go to agent**, and so do the editor's notifications. Kvali takes
 ## Share your week
 
 **Kvali: Share My Week** (or **Share my week** at the top of the view) draws the last seven days of all your agents: hours of agent work, tasks done, tokens, sessions, the agents you used and a bar per day. Wide (1200×630) for X and link previews, tall (1080×1350) for LinkedIn and Instagram. Save the PNG or copy it, copy the ready post, or open X or LinkedIn with the text filled in; you post it yourself. The card holds counts only: no project names, titles or prompts, and the API value only when you tick it. In a terminal: `kvali week`, and `kvali week --svg` writes the card as SVG.
+
+## Can't see your agent?
+
+**Kvali: Can't See Your Agent?** (in the view's **…** menu, and as a link at the bottom of the view) checks, for every agent, the folders Kvali reads its sessions from, and says what it found in plain words: sessions it shows, a folder that doesn't exist (the agent isn't used on this computer), sessions older than `kvali.activeWindowHours`, or an agent turned off in `kvali.agents.disabled`. It also says when the window runs in WSL, over SSH or in a container (Kvali then reads the agents' folders there), when agents keep sessions inside WSL that a Windows window can't read, and that agents running in the cloud keep no files on your computer.
+
+When an agent keeps writing to its folder while Kvali shows none of its sessions, the view says so by itself, with **Check why**. **Report a problem** on the check opens an issue with what was found (no paths), and Kvali's log (**Kvali: Show Log**) names each agent's folders and how many sessions it found.
 
 ## Install
 
@@ -181,7 +191,7 @@ curl -s --noproxy '*' -m 2 -o /dev/null -H 'Content-Type: application/json' --da
  Claude Code ─┐ ~/.claude/projects/*.jsonl, ~/.claude/tasks/
  Codex ───────┤ ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
  Gemini CLI ──┤ ~/.gemini/tmp/*/chats/session-*.jsonl
- Antigravity ─┤ ~/.gemini/antigravity-ide/brain/*/
+ Antigravity ─┤ ~/.gemini/antigravity-ide/brain/*/, ~/.gemini/antigravity/ (agy)
  Copilot ─────┤ ~/.copilot/session-state/*/events.jsonl          ┌──────────────┐    ┌───────────────────┐
  Cline, Roo ──┤ <editor>/User/globalStorage/<ext>/tasks/*/  ──▶ │ @kvali/core  │──▶ │ VS Code extension │
  OpenCode ────┤ ~/.local/share/opencode/opencode.db (read-only)  │ engine       │    │ CLI dashboard     │

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { utimesSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { ClaudeCodeAdapter } from '../src/adapters/claude-code.ts';
+import { ClaudeCodeAdapter, backgroundLabel, isLongLived } from '../src/adapters/claude-code.ts';
 import { progressOf } from '../src/model.ts';
 import { Clock, appendJsonl, engineFor, only, tmpHome, writeJsonl, writeText } from './helpers.ts';
 
@@ -471,6 +471,323 @@ test('Claude Code: a workflow started in the background counts as work until it 
   clock.advance(5_000);
   s = await only(engine);
   assert.equal(s.status, 'idle');
+});
+
+/** What Bash answers when a command goes to the background, as Claude Code writes it. */
+function backgrounded(clock: Clock, offset: number, toolUseId: string, taskId: string, outputDir: string, extra: Record<string, unknown> = {}) {
+  const out = path.join(outputDir, 'tasks', `${taskId}.output`);
+  return toolResult(
+    clock,
+    offset,
+    toolUseId,
+    `Command running in background with ID: ${taskId}. Output is being written to: ${out}. You will be notified when it completes.`,
+    { stdout: '', stderr: '', interrupted: false, isImage: false, noOutputExpected: false, backgroundTaskId: taskId, ...extra },
+  );
+}
+
+const shellNotice = (id: string, status: string, what: string) =>
+  `<task-notification>\n<task-id>${id}</task-id>\n<tool-use-id>tu_${id}</tool-use-id>\n<output-file>/tmp/claude/tasks/${id}.output</output-file>\n<status>${status}</status>\n<summary>Background command "${what}" ${status} (exit code 0)</summary>\n</task-notification>`;
+
+test('Claude Code: commands and monitors in the background keep the session working until they end', async () => {
+  const home = tmpHome();
+  const clock = new Clock('2026-12-04T10:00:00.000Z');
+  const file = path.join(home, '.claude', 'projects', '-work-shop', `${SID}.jsonl`);
+  const tmp = path.join(home, 'tmp');
+  writeJsonl(file, [
+    { ...base(clock, 0), type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'Run the suite and watch CI' } },
+    ...assistant(clock, 1_000, 'a', [
+      { type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'pnpm test --reporter dot', description: 'Run the test suite', run_in_background: true } },
+      { type: 'tool_use', id: 'tu_2', name: 'Monitor', input: { description: 'CI on PR 12', timeout_ms: 600_000, command: 'gh pr checks 12 --watch' } },
+    ], 'tool_use'),
+    backgrounded(clock, 2_000, 'tu_1', 'b1', tmp),
+    toolResult(clock, 2_100, 'tu_2', 'Monitor started (task m1, expires in 10m).', { taskId: 'm1', timeoutMs: 600_000, persistent: false }),
+    ...assistant(clock, 3_000, 'b', [{ type: 'text', text: 'I will be told when they finish.' }], 'end_turn'),
+  ]);
+  clock.advance(10_000);
+  const engine = engineFor(new ClaudeCodeAdapter(), home, clock);
+  let s = await only(engine);
+  assert.equal(s.status, 'working', 'not idle while the tests run');
+  assert.deepEqual([s.activity?.kind, s.activity?.label, s.activity?.detail], ['tool', '1 background command and 1 monitor', 'Run the test suite, CI on PR 12']);
+  assert.equal(s.recent?.[0].label, 'Monitor');
+  assert.equal(s.recent?.[0].detail, 'CI on PR 12');
+
+  // An event of the monitor wakes the model; the monitor goes on.
+  appendJsonl(file, [
+    { ...base(clock, 0), type: 'user', origin: { kind: 'task-notification' }, message: { role: 'user', content: '<task-notification>\n<task-id>m1</task-id>\n<summary>Monitor event: "CI on PR 12"</summary>\n<event>lint: pass</event>\n</task-notification>' } },
+    ...assistant(clock, 1_000, 'c', [{ type: 'text', text: 'Lint passed.' }], 'end_turn'),
+  ]);
+  clock.advance(5_000);
+  s = await only(engine);
+  assert.equal(s.status, 'working');
+  assert.equal(s.activity?.label, '1 background command and 1 monitor');
+
+  // The tests end: only the monitor is left.
+  appendJsonl(file, [
+    { ...base(clock, 0), type: 'user', origin: { kind: 'task-notification' }, message: { role: 'user', content: shellNotice('b1', 'completed', 'Run the test suite') } },
+    ...assistant(clock, 1_000, 'd', [{ type: 'text', text: 'All tests pass.' }], 'end_turn'),
+  ]);
+  clock.advance(5_000);
+  s = await only(engine);
+  assert.equal(s.status, 'working');
+  assert.deepEqual([s.activity?.kind, s.activity?.label, s.activity?.detail], ['tool', '1 monitor', 'CI on PR 12']);
+
+  // Past its deadline the monitor is over, even with its notice not yet written.
+  clock.advance(10 * 60_000 + 60_000);
+  s = await only(engine);
+  assert.equal(s.status, 'idle');
+  assert.equal(s.activity, undefined);
+});
+
+test('Claude Code: a server, a persistent monitor, or a command that ends with the answer is no work to wait for', async () => {
+  const home = tmpHome();
+  const clock = new Clock('2026-12-04T10:00:00.000Z');
+  const file = path.join(home, '.claude', 'projects', '-work-shop', `${SID}.jsonl`);
+  const tmp = path.join(home, 'tmp');
+  writeJsonl(file, [
+    { ...base(clock, 0), type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'Start it and show me' } },
+    ...assistant(clock, 1_000, 'a', [
+      { type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'pnpm dev', description: 'Start the dev server', run_in_background: true } },
+      { type: 'tool_use', id: 'tu_2', name: 'Bash', input: { command: 'python app.py', description: 'Start the API', run_in_background: true } },
+      { type: 'tool_use', id: 'tu_3', name: 'Bash', input: { command: 'pnpm build', description: 'Build' } },
+      { type: 'tool_use', id: 'tu_4', name: 'Monitor', input: { description: 'errors in the server log', timeout_ms: 1_800_000, command: 'tail -f log' } },
+    ], 'tool_use'),
+    backgrounded(clock, 2_000, 'tu_1', 'b1', tmp),
+    backgrounded(clock, 2_100, 'tu_2', 'b2', tmp),
+    // A subagent's command, or a headless session's: it is stopped at the final answer.
+    backgrounded(clock, 2_200, 'tu_3', 'b3', tmp, { backgroundEndsWithFinalResponse: true }),
+    toolResult(clock, 2_300, 'tu_4', 'Monitor started (task m1, no deadline).', { taskId: 'm1', timeoutMs: 0, persistent: true }),
+    ...assistant(clock, 3_000, 'b', [{ type: 'text', text: 'It runs at http://localhost:5173.' }], 'end_turn'),
+  ]);
+  // The API says what it is in its first lines.
+  writeText(path.join(tmp, 'tasks', 'b2.output'), ' * Serving Flask app "app"\n * Running on http://127.0.0.1:5000\n');
+  clock.advance(10_000);
+  const engine = engineFor(new ClaudeCodeAdapter(), home, clock);
+  const s = await only(engine);
+  assert.equal(s.status, 'idle');
+  assert.equal(s.activity, undefined);
+});
+
+test('Claude Code: a background command the model stops ends there, and its output keeps it alive', async () => {
+  const home = tmpHome();
+  const clock = new Clock('2026-12-04T10:00:00.000Z');
+  const file = path.join(home, '.claude', 'projects', '-work-shop', `${SID}.jsonl`);
+  const tmp = path.join(home, 'tmp');
+  const output = path.join(tmp, 'tasks', 'b1.output');
+  writeJsonl(file, [
+    { ...base(clock, 0), type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'Train the model' } },
+    ...assistant(clock, 1_000, 'a', [{ type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'python train.py --epochs 40', run_in_background: true } }], 'tool_use'),
+    // Moved to the background by the person (Ctrl+B).
+    backgrounded(clock, 2_000, 'tu_1', 'b1', tmp, { backgroundedByUser: true }),
+    ...assistant(clock, 3_000, 'b', [{ type: 'text', text: 'Training runs; I will report when it ends.' }], 'end_turn'),
+  ]);
+  writeText(output, 'epoch 1/40 loss 2.31\n');
+  clock.advance(10_000);
+  const engine = engineFor(new ClaudeCodeAdapter(), home, clock);
+  let s = await only(engine);
+  assert.equal(s.status, 'working');
+  assert.deepEqual([s.activity?.kind, s.activity?.label, s.activity?.detail], ['command', '1 background command', 'python train.py --epochs 40']);
+
+  // Nothing in the transcript for 40 minutes, but the training prints: still at work.
+  clock.advance(40 * 60_000);
+  writeText(output, 'epoch 1/40 loss 2.31\nepoch 30/40 loss 0.12\n');
+  utimesSync(output, clock.t / 1000, clock.t / 1000);
+  s = await only(engine);
+  assert.equal(s.status, 'working');
+
+  // The model stops it: Claude Code sends no notification for that.
+  appendJsonl(file, [
+    { ...base(clock, 0), type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'Stop it, that is enough' } },
+    ...assistant(clock, 1_000, 'c', [{ type: 'tool_use', id: 'tu_2', name: 'TaskStop', input: { task_id: 'b1' } }], 'tool_use'),
+    toolResult(clock, 2_000, 'tu_2', '{"message":"Successfully stopped task: b1"}', { message: 'Successfully stopped task: b1 (python train.py --epochs 40)', task_id: 'b1', task_type: 'local_bash', command: 'python train.py --epochs 40' }),
+    ...assistant(clock, 3_000, 'd', [{ type: 'text', text: 'Stopped at epoch 30.' }], 'end_turn'),
+  ]);
+  clock.advance(5_000);
+  s = await only(engine);
+  assert.equal(s.status, 'idle');
+  assert.equal(s.recent?.[0].label, 'TaskStop', 'stopping a task is an action, not a change to the plan');
+});
+
+test('Claude Code: a goal keeps the session going until a check finds it met', async () => {
+  const home = tmpHome();
+  const clock = new Clock('2026-12-04T10:00:00.000Z');
+  const file = path.join(home, '.claude', 'projects', '-work-shop', `${SID}.jsonl`);
+  const condition = 'all tests in test/auth pass (pnpm test exits 0)';
+  const goalStatus = (offset: number, fields: Record<string, unknown>) => ({ ...base(clock, offset), type: 'attachment', attachment: { type: 'goal_status', condition, ...fields } });
+  // What Claude Code writes when the check finds the goal unmet: the model is told to go on.
+  const pushback = (offset: number) => ({ ...base(clock, offset), type: 'user', isMeta: true, message: { role: 'user', content: 'Stop hook feedback: not yet' } });
+  writeJsonl(file, [
+    { ...base(clock, 0), type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'Fix the auth tests' } },
+    ...assistant(clock, 1_000, 'a', [{ type: 'text', text: 'Which ones fail?' }], 'end_turn'),
+    { ...base(clock, 60_000), type: 'user', message: { role: 'user', content: `<command-name>/goal</command-name>\n<command-message>goal</command-message>\n<command-args>${condition}</command-args>` } },
+    goalStatus(60_001, { met: false, sentinel: true }),
+    { ...base(clock, 60_002), type: 'user', isMeta: true, message: { role: 'user', content: `A session-scoped Stop hook is now active with condition: "${condition}".` } },
+  ]);
+  clock.advance(60_000 + 10_000);
+  const engine = engineFor(new ClaudeCodeAdapter(), home, clock);
+  let s = await only(engine);
+  assert.equal(s.status, 'working', 'a goal set: the model starts on it');
+  assert.deepEqual(s.goal && [s.goal.condition, s.goal.state, s.goal.checks], [condition, 'active', undefined]);
+  assert.equal(s.turns, 1, 'setting a goal is no new request');
+
+  appendJsonl(file, [
+    ...assistant(clock, 0, 'b', [{ type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'pnpm test test/auth', description: 'Run the auth tests' } }], 'tool_use'),
+    toolResult(clock, 20_000, 'tu_1', '2 failed'),
+    ...assistant(clock, 30_000, 'c', [{ type: 'text', text: 'Fixed the token check.' }], 'end_turn'),
+  ]);
+  clock.advance(40_000);
+  s = await only(engine);
+  assert.equal(s.status, 'working', 'the model stopped: the goal is being checked');
+  assert.deepEqual([s.activity?.label, s.activity?.detail], ['Checking the goal', condition]);
+
+  // Not met yet: the model is sent on.
+  appendJsonl(file, [goalStatus(0, { met: false, reason: 'test/auth/login.test.ts still fails' }), pushback(1)]);
+  clock.advance(5_000);
+  s = await only(engine);
+  assert.equal(s.status, 'working');
+  assert.equal(s.activity?.label, 'Working toward the goal');
+  assert.deepEqual(s.goal && [s.goal.state, s.goal.reason, s.goal.checks], ['active', 'test/auth/login.test.ts still fails', 1]);
+  assert.equal(s.turns, 1, "the check's feedback is no request either");
+
+  appendJsonl(file, [
+    ...assistant(clock, 0, 'd', [{ type: 'tool_use', id: 'tu_2', name: 'Edit', input: { file_path: '/work/shop/src/login.ts' } }], 'tool_use'),
+    toolResult(clock, 2_000, 'tu_2', 'ok'),
+    ...assistant(clock, 3_000, 'e', [{ type: 'text', text: 'All green.' }], 'end_turn'),
+    goalStatus(8_000, { met: true, reason: 'pnpm test exits 0', iterations: 2, durationMs: 120_000, tokens: 90_000 }),
+  ]);
+  clock.advance(10_000);
+  s = await only(engine);
+  assert.equal(s.status, 'idle');
+  assert.deepEqual(s.goal && [s.goal.state, s.goal.reason, s.goal.checks], ['met', 'pnpm test exits 0', 2]);
+
+  // A new request: the met goal is done with.
+  appendJsonl(file, [{ ...base(clock, 0), type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'Now the docs' } }]);
+  s = await only(engine);
+  assert.equal(s.goal, undefined);
+
+  // A goal whose check never comes (an API error, a limit): it paused, and the session waits.
+  appendJsonl(file, [
+    ...assistant(clock, 1_000, 'f', [{ type: 'text', text: 'Updating the docs.' }], 'end_turn'),
+    { ...base(clock, 2_000), type: 'attachment', attachment: { type: 'goal_status', condition: 'the docs build', met: false, sentinel: true } },
+    ...assistant(clock, 3_000, 'g', [{ type: 'text', text: 'Done with the build.' }], 'end_turn'),
+  ]);
+  clock.advance(3 * 60_000);
+  s = await only(engine);
+  assert.equal(s.status, 'idle');
+  assert.equal(s.statusDetail, 'Goal paused');
+  assert.deepEqual(s.goal && [s.goal.condition, s.goal.state], ['the docs build', 'active']);
+
+  // Cleared with /goal clear.
+  appendJsonl(file, [{ ...base(clock, 0), type: 'attachment', attachment: { type: 'goal_status', condition: 'the docs build', met: true, sentinel: true } }]);
+  s = await only(engine);
+  assert.equal(s.goal, undefined);
+  assert.equal(s.statusDetail, undefined);
+});
+
+test('Claude Code: a short report of the subagents of the latest request', async () => {
+  const home = tmpHome();
+  const clock = new Clock('2026-12-04T10:00:00.000Z');
+  const file = path.join(home, '.claude', 'projects', '-work-shop', `${SID}.jsonl`);
+  writeJsonl(file, [
+    { ...base(clock, 0), type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'Review auth and add tests' } },
+    ...assistant(clock, 1_000, 'a', [
+      { type: 'tool_use', id: 'tu_1', name: 'Agent', input: { description: 'Find the auth code', prompt: '…', subagent_type: 'Explore' } },
+      { type: 'tool_use', id: 'tu_2', name: 'Agent', input: { description: 'Write tests', prompt: '…', subagent_type: 'general-purpose', run_in_background: true } },
+    ], 'tool_use'),
+    toolResult(clock, 2_000, 'tu_2', 'Async agent launched successfully.', { isAsync: true, status: 'async_launched', agentId: 'a2', description: 'Write tests', prompt: '…', outputFile: '' }),
+    toolResult(clock, 66_000, 'tu_1', 'Found it.\nagentId: f1\n<usage>subagent_tokens: 41000\ntool_uses: 12\nduration_ms: 65000</usage>', {
+      status: 'completed',
+      agentId: 'f1',
+      agentType: 'Explore',
+      content: [{ type: 'text', text: 'Found it.' }],
+      totalTokens: 41_000,
+      totalToolUseCount: 12,
+      totalDurationMs: 65_000,
+      usage: {},
+      prompt: '…',
+    }),
+    ...assistant(clock, 67_000, 'b', [{ type: 'text', text: 'Tests are being written.' }], 'end_turn'),
+  ]);
+  clock.advance(70_000);
+  const engine = engineFor(new ClaudeCodeAdapter(), home, clock);
+  let s = await only(engine);
+  const brief = () =>
+    s.subagents && [s.subagents.more, ...s.subagents.runs.map((r) => [r.label, r.type, r.status, r.background ?? false, r.tokens, r.toolUses, r.endedAt === undefined ? undefined : r.endedAt - r.startedAt])];
+  assert.deepEqual(brief(), [0, ['Find the auth code', 'Explore', 'done', false, 41_000, 12, 65_000], ['Write tests', 'general-purpose', 'running', true, undefined, undefined, undefined]]);
+
+  // It reports back with its usage.
+  appendJsonl(file, [
+    {
+      ...base(clock, 0),
+      type: 'user',
+      origin: { kind: 'task-notification' },
+      message: {
+        role: 'user',
+        content: '<task-notification>\n<task-id>a2</task-id>\n<status>completed</status>\n<summary>Agent "Write tests" finished</summary>\n<result>…</result>\n<usage><subagent_tokens>52000</subagent_tokens><tool_uses>30</tool_uses><duration_ms>90000</duration_ms></usage>\n</task-notification>',
+      },
+    },
+    ...assistant(clock, 1_000, 'c', [{ type: 'text', text: 'Tests are in.' }], 'end_turn'),
+  ]);
+  clock.advance(5_000);
+  s = await only(engine);
+  assert.deepEqual(brief()?.[2], ['Write tests', 'general-purpose', 'done', true, 52_000, 30, 70_000 - 1_001]);
+
+  // A new request starts a new report; one the person interrupts, one the model stops.
+  appendJsonl(file, [
+    { ...base(clock, 0), type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'Now refactor it' } },
+    ...assistant(clock, 1_000, 'd', [
+      { type: 'tool_use', id: 'tu_3', name: 'Agent', input: { description: 'Plan the refactor', prompt: '…', subagent_type: 'Plan' } },
+      { type: 'tool_use', id: 'tu_4', name: 'Task', input: { description: 'Rename helpers', prompt: '…', run_in_background: true } },
+    ], 'tool_use'),
+    toolResult(clock, 2_000, 'tu_4', 'Async agent launched successfully.', { isAsync: true, status: 'async_launched', agentId: 'a4', description: 'Rename helpers', prompt: '…', outputFile: '' }),
+    { ...base(clock, 3_000), type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_3', content: '[Request interrupted by user for tool use]', is_error: true }] } },
+    { ...base(clock, 3_001), type: 'user', message: { role: 'user', content: '[Request interrupted by user for tool use]' } },
+  ]);
+  clock.advance(10_000);
+  s = await only(engine);
+  assert.deepEqual(brief(), [0, ['Plan the refactor', 'Plan', 'stopped', false, undefined, undefined, 2_000], ['Rename helpers', undefined, 'running', true, undefined, undefined, undefined]]);
+  appendJsonl(file, [
+    { ...base(clock, 0), type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'Stop the renaming' } },
+    ...assistant(clock, 1_000, 'e', [{ type: 'tool_use', id: 'tu_5', name: 'TaskStop', input: { task_id: 'a4' } }], 'tool_use'),
+    toolResult(clock, 2_000, 'tu_5', 'Stopped.', { message: 'Successfully stopped task: a4', task_id: 'a4', task_type: 'local_agent' }),
+    ...assistant(clock, 3_000, 'f', [{ type: 'text', text: 'Stopped it.' }], 'end_turn'),
+  ]);
+  clock.advance(5_000);
+  s = await only(engine);
+  assert.equal(s.status, 'idle');
+  assert.equal(s.subagents, undefined, 'the latest request started none, and none is at work');
+});
+
+test('Claude Code: which background commands run until stopped', () => {
+  for (const cmd of [
+    'pnpm dev',
+    'npm run dev:web',
+    'npm start',
+    'cd web && pnpm --filter app dev',
+    'python -m http.server 8000',
+    'python manage.py runserver 0.0.0.0:8000',
+    'node server.js',
+    'npx vite',
+    'tail -f logs/app.log',
+    'docker compose up --build',
+    'tsc --watch',
+    'uvicorn main:app --reload',
+    'while true; do curl -s localhost:3000/health; sleep 5; done',
+    'bash -c "npm run serve"',
+  ]) {
+    assert.ok(isLongLived(cmd), cmd);
+  }
+  for (const cmd of ['pnpm test', 'npm run build', 'cargo build --release', 'pytest -x tests/', 'sleep 120 && gh run view 42', 'gh run watch 1234', 'gh pr checks 12 --watch', 'pnpm vite build', 'make -j8', 'vitest run', 'python train.py --epochs 40']) {
+    assert.ok(!isLongLived(cmd), cmd);
+  }
+});
+
+test('Claude Code: background work in words', () => {
+  assert.equal(backgroundLabel([{ kind: 'agent' }, { kind: 'agent' }]), '2 background agents');
+  assert.equal(backgroundLabel([{ kind: 'workflow' }]), '1 workflow');
+  assert.equal(backgroundLabel([{ kind: 'agent' }, { kind: 'agent' }, { kind: 'workflow' }]), '2 background agents and 1 workflow');
+  assert.equal(backgroundLabel([{ kind: 'command' }, { kind: 'command' }]), '2 background commands');
+  assert.equal(backgroundLabel([{ kind: 'agent' }, { kind: 'command' }, { kind: 'monitor' }]), '1 background agent, 1 command and 1 monitor');
+  assert.equal(backgroundLabel([{ kind: 'monitor' }]), '1 monitor');
 });
 
 test('Claude Code: the plugin counts background agents exactly, a stop from the task list too', async () => {

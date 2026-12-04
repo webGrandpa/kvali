@@ -55,6 +55,8 @@ export interface ViewState {
   phone?: PhoneView;
   /** Sessions Kvali continues by itself once their limit resets: session key → when. */
   scheduled?: Record<string, number>;
+  /** Sessions hidden with their ×: session key → its last activity then. One that changes since shows again. */
+  dismissed?: Record<string, number>;
   /** Show the phone card (after setup, or when asked). */
   phoneCard: boolean;
 }
@@ -67,6 +69,8 @@ export type FromWebview =
   | { type: 'continue'; key: string }
   | { type: 'cancelContinue'; key: string }
   | { type: 'goto'; key: string }
+  | { type: 'dismiss'; keys: string[] }
+  | { type: 'undismiss'; keys: string[] }
   | { type: 'runSetup' }
   | { type: 'dismissSetup' }
   | { type: 'copy'; text: string }
@@ -80,6 +84,7 @@ export const WEBVIEW_COMMANDS = [
   'kvali.setup',
   'kvali.addProgressProtocol',
   'kvali.reportProblem',
+  'kvali.findAgents',
   'kvali.refresh',
   'kvali.showLog',
   'kvali.phoneSetup',

@@ -492,6 +492,12 @@ abstract class ClineFamilyAdapter implements Adapter {
     return [];
   }
 
+  /** Its task folders in the editors' storage it found (none when the extension isn't there). */
+  async searchPaths(ctx: AdapterContext): Promise<string[]> {
+    await this.findStores(ctx);
+    return [...this.stores.keys()].map((d) => path.join(d, 'tasks'));
+  }
+
   /** A setting that moves the storage (Roo Code's `customStoragePath`), read from the editors' settings. */
   protected customStorageDirs(_ctx: AdapterContext): Promise<string[]> {
     return Promise.resolve([]);
@@ -766,6 +772,10 @@ export class ClineAdapter extends ClineFamilyAdapter {
   override async poll(ctx: AdapterContext): Promise<AgentSession[]> {
     return [...(await super.poll(ctx)), ...(await this.sdk.poll(ctx, this.label))];
   }
+
+  override async searchPaths(ctx: AdapterContext): Promise<string[]> {
+    return [...(await super.searchPaths(ctx)), this.sdk.sessionsDir(ctx)];
+  }
 }
 
 export class RooCodeAdapter extends ClineFamilyAdapter {
@@ -982,6 +992,10 @@ export class ClineSdkSessions {
 
   private root(ctx: AdapterContext): string {
     return ctx.env.CLINE_SESSION_DATA_DIR || path.join(clineDataDir(ctx.home, ctx.env), 'sessions');
+  }
+
+  sessionsDir(ctx: AdapterContext): string {
+    return this.root(ctx);
   }
 
   async poll(ctx: AdapterContext, label: string): Promise<AgentSession[]> {

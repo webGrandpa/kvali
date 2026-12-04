@@ -100,3 +100,11 @@ export function PhoneIcon() {
     </svg>
   );
 }
+
+export function CloseIcon() {
+  return (
+    <svg {...base} width={12} height={12} class="icon">
+      <path d="m4 4 8 8m0-8-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+    </svg>
+  );
+}

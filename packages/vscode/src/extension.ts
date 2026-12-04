@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import * as vscode from 'vscode';
@@ -59,6 +60,7 @@ import {
   type SetupOptions,
   type Snapshot,
 } from '@kvali/core';
+import { checkHtml, checkLines, checkReportText, checkSummary, noteLines, wslAgentFolders } from './check.ts';
 import { readConfig, type KvaliConfig } from './config.ts';
 import { isWebviewCommand, type FromWebview, type SetupState } from './messages.ts';
 import { Notifier } from './notifier.ts';
@@ -72,6 +74,8 @@ import { SAFE_ID, safeFile, safeFolder } from './paths.ts';
 import { WindowRegistry } from './windows.ts';
 
 const SETUP_KEY = 'kvali.setup';
+/** Sessions hidden with their ×, on this computer: session key → its last activity when hidden. */
+const DISMISSED_KEY = 'kvali.dismissed';
 const REPO = 'https://github.com/webGrandpa/kvali';
 
 /** Public API returned from `activate`, so other extensions (and tests) can read Kvali's data. */
@@ -149,6 +153,41 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
 
   const phone = new PhoneSender(home, () => engine.snapshot, () => hub.isHub, log);
   let phoneCard = false;
+  let checkPanel: vscode.WebviewPanel | undefined;
+  let lastCheckReport = '';
+
+  /**
+   * "Can't see your agent?": where each agent's sessions are looked for, what is there, and what
+   * hides them (a WSL or remote window, the cloud), in a panel with the report to copy or send.
+   */
+  async function findAgents(): Promise<void> {
+    await engine.tick();
+    const local = process.platform === 'win32' && !vscode.env.remoteName;
+    const [checks, wsl] = await Promise.all([engine.check(), local ? wslAgentFolders() : Promise.resolve({})]);
+    const now = Date.now();
+    const lines = checkLines(checks, now, config.activeWindowHours, home);
+    const notes = noteLines({ remote: vscode.env.remoteName, wsl });
+    const version = String(context.extension.packageJSON.version ?? '?');
+    const header = `Kvali ${version} · ${vscode.env.appName} · ${process.platform}-${process.arch} · checked ${new Date(now).toLocaleString()}`;
+    lastCheckReport = checkReportText(lines, notes, header);
+    log.info(`Can't see your agent? check:\n${lastCheckReport}`);
+    if (!checkPanel) {
+      checkPanel = vscode.window.createWebviewPanel('kvali.check', "Can't see your agent?", vscode.ViewColumn.Active, { enableScripts: true, localResourceRoots: [] });
+      checkPanel.onDidDispose(() => {
+        checkPanel = undefined;
+      });
+      checkPanel.webview.onDidReceiveMessage(async (m: { type?: unknown }) => {
+        if (m?.type === 'again') await findAgents();
+        else if (m?.type === 'report') await reportProblem();
+        else if (m?.type === 'log') log.show();
+        else if (m?.type === 'copy') {
+          await vscode.env.clipboard.writeText(lastCheckReport);
+          void vscode.window.setStatusBarMessage('Kvali: report copied', 2_000);
+        }
+      });
+    } else checkPanel.reveal();
+    checkPanel.webview.html = checkHtml(lines, notes, header, randomBytes(16).toString('base64'), checkPanel.webview.cspSource);
+  }
 
   const view = new AgentsView(context.extensionUri, (m) => void onMessage(m));
   const statusBar = new StatusBar();
@@ -184,7 +223,32 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       phone: phone.view(),
       phoneCard,
       scheduled: Object.fromEntries([...scheduled].map(([k, v]) => [k, v.at])),
+      dismissed: dismissedSessions(),
     });
+  }
+
+  function dismissedSessions(): Record<string, number> {
+    const d = context.globalState.get<Record<string, number>>(DISMISSED_KEY);
+    return d && typeof d === 'object' ? d : {};
+  }
+
+  /**
+   * Hides sessions until they change again (their own ×, or a project's "Hide finished"), or shows
+   * them again. Only sessions in the snapshot are kept, so the list never outgrows the active window.
+   */
+  async function setDismissed(keys: unknown, hide: boolean): Promise<void> {
+    if (!Array.isArray(keys)) return;
+    const live = new Map(engine.snapshot.sessions.map((s) => [s.key, s]));
+    const next: Record<string, number> = {};
+    for (const [k, v] of Object.entries(dismissedSessions())) if (live.has(k) && typeof v === 'number') next[k] = v;
+    for (const k of keys.slice(0, 500)) {
+      if (typeof k !== 'string') continue;
+      const s = live.get(k);
+      if (!hide) delete next[k];
+      else if (s && s.status !== 'working' && s.status !== 'waiting') next[k] = s.updatedAt;
+    }
+    await context.globalState.update(DISMISSED_KEY, next);
+    pushState();
   }
 
   function refreshStatusBar(): void {
@@ -629,6 +693,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       ([agent, r]) =>
         `| ${agent} | ${r.sessions} | ${[...r.versions].slice(0, 3).join(', ') || '–'} | ${[...r.statuses].map(([k, v]) => `${k} ${v}`).join(', ')} | ${r.noPlan} | ${r.tokens} |`,
     );
+    const check = checkSummary(checkLines(await engine.check(), Date.now(), config.activeWindowHours, home));
     const body = [
       '**What happened, and what did you expect?**',
       '',
@@ -642,6 +707,9 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       ...table,
       '',
       snap.errors.length ? `Errors:\n${snap.errors.map((e) => `- ${e.agent}: ${redactPaths(e.message, os.homedir())}`).join('\n')}` : 'Errors: none',
+      '',
+      check.length ? `Agents' folders (Can't see your agent?):\n${check.join('\n')}` : "Agents' folders: none found",
+      `Window: ${vscode.env.remoteName ?? 'local'}`,
       '',
       '_Generated by "Kvali: Report a Problem". It contains no prompts, titles, paths or code._',
     ].join('\n');
@@ -679,6 +747,12 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       }
       case 'cancelContinue':
         cancelScheduled(m.key);
+        return;
+      case 'dismiss':
+        await setDismissed(m.keys, true);
+        return;
+      case 'undismiss':
+        await setDismissed(m.keys, false);
         return;
       case 'goto': {
         const s = findSession(m.key);
@@ -734,6 +808,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       vscode.workspace.getConfiguration('kvali').update('scope', config.scope === 'all' ? 'workspace' : 'all', vscode.ConfigurationTarget.Global),
     ),
     vscode.commands.registerCommand('kvali.reportProblem', () => reportProblem()),
+    vscode.commands.registerCommand('kvali.findAgents', () => findAgents()),
     vscode.commands.registerCommand('kvali.phoneSetup', () => phoneSetup()),
     vscode.commands.registerCommand('kvali.phoneTest', () => phoneTest()),
     vscode.commands.registerCommand('kvali.phoneOff', async () => {

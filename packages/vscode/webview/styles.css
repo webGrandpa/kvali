@@ -297,6 +297,65 @@ body.vscode-high-contrast-light .agent-opencode {
   background: color-mix(in srgb, var(--c-work) 22%, transparent);
   color: var(--vscode-foreground);
 }
+.badge.wait {
+  background: color-mix(in srgb, var(--c-wait) 26%, transparent);
+  color: var(--vscode-foreground);
+}
+.group-tools {
+  display: flex;
+  justify-content: flex-end;
+  margin: -2px 0 2px;
+}
+.hidden-line {
+  margin: 4px 2px 10px;
+}
+.find-line {
+  margin: 6px 2px 2px;
+}
+.find-line .link {
+  color: var(--muted);
+}
+.find-line .link:hover {
+  color: var(--vscode-textLink-foreground);
+}
+.unseen {
+  margin: 2px 0 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--c-wait) 14%, transparent);
+}
+.elsewhere {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 6px;
+  color: var(--c-wait);
+}
+
+/* The × that hides a session: quiet until the card is pointed at or focused. */
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin: -2px -4px -2px 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.55;
+}
+.card:hover .icon-btn,
+.icon-btn:focus-visible {
+  opacity: 1;
+}
+.icon-btn:hover {
+  background: var(--vscode-toolbar-hoverBackground, color-mix(in srgb, var(--vscode-foreground) 12%, transparent));
+  color: var(--vscode-foreground);
+}
 
 /* ---------- session cards ---------- */
 
@@ -406,6 +465,46 @@ time {
 }
 .d-limit {
   color: var(--vscode-editorWarning-foreground, var(--c-wait));
+}
+.goal {
+  margin: -2px 0 6px;
+  font-size: 0.92em;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
+}
+.goal .mark {
+  display: inline-block;
+  width: 12px;
+}
+.goal .cond {
+  font-weight: 500;
+}
+.g-active .mark {
+  color: var(--c-work);
+}
+.g-met .mark {
+  color: var(--c-done);
+}
+.g-failed {
+  color: var(--c-err);
+}
+.subagents {
+  margin: 0 0 6px;
+}
+.subagents .recent {
+  margin-top: 2px;
+}
+.recent li.run-done .mark {
+  color: var(--c-done);
+}
+.recent li.run-running .mark {
+  color: var(--c-work);
+}
+.recent li.run-failed .mark {
+  color: var(--c-err);
 }
 .link.strong {
   font-weight: 600;

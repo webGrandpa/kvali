@@ -83,7 +83,7 @@ import {
   secureKvaliHome,
 } from '@kvali/core';
 
-const VERSION = '0.7.10';
+const VERSION = '0.7.11';
 
 interface Options {
   json: boolean;
@@ -400,6 +400,10 @@ export function render(snap: Snapshot, opts: Options, width = process.stdout.col
       const eta = s.status === 'working' ? planEta(s, now) : undefined;
       if (eta !== undefined) doing.push(c.cyan(fmtEta(eta)));
       if (s.loop) doing.push(c.red(`⟳ going in circles: ${s.loop.detail ?? s.loop.label} failed ${s.loop.count}×`));
+      if (s.goal) {
+        const g = s.goal;
+        doing.push(g.state === 'met' ? c.green(`✓ goal met: ${g.condition}`) : g.state === 'failed' ? c.red(`✗ goal can't be met: ${g.reason ?? g.condition}`) : c.cyan(`◎ goal: ${g.condition}`));
+      }
       if (s.status === 'working' && s.activity) {
         const a = s.activity;
         doing.push(c.gray(`${a.label}${a.detail ? `: ${a.detail}` : ''} · ${fmtDuration(now - a.startedAt)}`));
@@ -411,7 +415,12 @@ export function render(snap: Snapshot, opts: Options, width = process.stdout.col
       if (tok !== undefined) meta.push(`${fmtTokens(tok)} tok`);
       if (s.costUsd !== undefined) meta.push(`API value ${fmtUsd(s.costUsd)}`);
       if (s.context?.window) meta.push(`context ${Math.round((s.context.used / s.context.window) * 100)}%`);
-      if (s.activeSubagents) meta.push(`${s.activeSubagents} subagent${s.activeSubagents > 1 ? 's' : ''}`);
+      if (s.subagents) {
+        const runs = s.subagents.runs;
+        const n = (st: string) => runs.filter((r) => r.status === st).length;
+        const parts = (['running', 'done', 'failed', 'stopped'] as const).filter((st) => n(st)).map((st) => `${n(st)} ${st}`);
+        meta.push(`subagents ${parts.join(', ')}`);
+      } else if (s.activeSubagents) meta.push(`${s.activeSubagents} subagent${s.activeSubagents > 1 ? 's' : ''}`);
       const metaStr = c.gray(meta.join(' · '));
       const indent = '            ';
       const leftWidth = Math.max(10, w - indent.length - visible(metaStr) - 2);

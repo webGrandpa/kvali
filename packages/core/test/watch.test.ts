@@ -104,3 +104,34 @@ test('Codex: a rollout the watcher names is followed from any day\'s folder', as
   assert.ok(snap.sessions.some((s) => s.id === B), 'found in a folder forty days old within a second');
   assert.deepEqual(adapter.watchRoots({ home, env: {} } as never), [root]);
 });
+
+test('Engine.check: where each agent looks, whether it is there, and when it was written', async () => {
+  const home = tmpHome();
+  const root = path.join(home, '.codex', 'sessions');
+  const at = Date.parse('2026-11-20T10:00:00.000Z');
+  writeJsonl(path.join(dayDir(root, at), `rollout-old-${A}.jsonl`), rollout(A, at, 'Old work'));
+  const { utimesSync } = await import('node:fs');
+  utimesSync(path.join(dayDir(root, at), `rollout-old-${A}.jsonl`), at / 1000, at / 1000);
+  const engine = new Engine({ adapters: [new CodexAdapter(), new ClaudeCodeAdapter()], home, env: {}, now: () => at + 5 * 86_400_000, disabled: ['claude-code'] });
+  await engine.tick();
+  const [codex, claude] = await engine.check();
+  assert.equal(codex.agent, 'codex');
+  assert.equal(codex.sessions, 0, 'five days old: outside the day Kvali shows');
+  assert.deepEqual(codex.places.map((p) => [p.path, p.exists, p.watched]), [[root, true, false]]);
+  assert.equal(codex.places[0].newestMs, at);
+  assert.equal(claude.disabled, true);
+  assert.equal(claude.places[0].exists, false);
+});
+
+test('Engine: an agent busy in its folders with no session shown is flagged as unseen', async () => {
+  const home = tmpHome();
+  const clock = new Clock('2026-11-29T10:00:00.000Z');
+  const engine = engineFor(new CodexAdapter(), home, clock);
+  const note = (engine as unknown as { noteChange(id: string): void }).noteChange.bind(engine);
+  for (let i = 0; i < 9; i += 1) note('codex');
+  assert.equal((await engine.tick()).unseen, undefined, 'nine changes: not yet');
+  note('codex');
+  assert.deepEqual((await engine.tick()).unseen, [{ agent: 'codex', label: 'Codex' }]);
+  clock.advance(3 * 60_000);
+  assert.equal((await engine.tick()).unseen, undefined, 'quiet again for two minutes');
+});

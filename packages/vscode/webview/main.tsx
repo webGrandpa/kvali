@@ -24,10 +24,11 @@ import {
   type Progress,
   type ProjectGroup,
   type SessionStatus,
+  type SubagentRun,
   type TaskItem,
 } from '@kvali/core/browser';
 import type { FromWebview, PhoneView, Scope, ViewState } from '../src/messages.ts';
-import { Chevron, PhoneIcon, StatusIcon, TaskIcon } from './icons.tsx';
+import { Chevron, CloseIcon, PhoneIcon, StatusIcon, TaskIcon } from './icons.tsx';
 
 declare function acquireVsCodeApi(): { postMessage(m: unknown): void; getState(): unknown; setState(s: unknown): void };
 const vscode = acquireVsCodeApi();
@@ -145,6 +146,69 @@ function LoopLine({ loop, now }: { loop: NonNullable<AgentSession['loop']>; now:
     >
       ⟳ Going in circles: “{cut}” failed {loop.count}× · {fmtDuration(now - loop.since)}
       {loop.tokens ? ` · ${fmtTokens(loop.tokens)} tokens` : ''}
+    </div>
+  );
+}
+
+/** The condition the session works toward (Claude Code's /goal), and the last check's word on it. */
+function GoalLine({ goal }: { goal: NonNullable<AgentSession['goal']> }) {
+  const checks = goal.checks ? ` · ${goal.checks} check${goal.checks === 1 ? '' : 's'}` : '';
+  const title = `Goal: ${goal.condition}${goal.reason ? `\nLast check: ${goal.reason}` : ''}`;
+  if (goal.state === 'met') {
+    return (
+      <div class="goal g-met" title={title}>
+        <span class="mark">✓</span> Goal met: <span class="cond">{goal.condition}</span>
+        <span class="muted">{checks}</span>
+      </div>
+    );
+  }
+  if (goal.state === 'failed') {
+    return (
+      <div class="goal g-failed" title={title}>
+        <span class="mark">✗</span> Goal can’t be met{goal.reason ? `: ${goal.reason}` : ''}
+      </div>
+    );
+  }
+  return (
+    <div class="goal g-active" title={title}>
+      <span class="mark">◎</span> Goal: <span class="cond">{goal.condition}</span>
+      {goal.reason && <span class="muted"> · not yet: {goal.reason}</span>}
+    </div>
+  );
+}
+
+const RUN_MARK: Record<SubagentRun['status'], string> = { running: '◌', done: '✓', failed: '✗', stopped: '–' };
+/** Rows of the subagent report a card shows; the rest are counted. */
+const RUN_ROWS = 4;
+
+/** The subagents of the latest request: what each was asked, how it went, what it took. */
+function SubagentReport({ sub, now }: { sub: NonNullable<AgentSession['subagents']>; now: number }) {
+  const count = (st: SubagentRun['status']) => sub.runs.filter((r) => r.status === st).length;
+  const counts = (['running', 'done', 'failed', 'stopped'] as const)
+    .map((st) => (count(st) ? `${count(st)} ${st}` : ''))
+    .filter(Boolean)
+    .join(' · ');
+  // Those at work first, then the latest to finish.
+  const rows = [...sub.runs.filter((r) => r.status === 'running'), ...sub.runs.filter((r) => r.status !== 'running').reverse()].slice(0, RUN_ROWS);
+  const left = sub.runs.length - rows.length + sub.more;
+  return (
+    <div class="subagents">
+      <div class="muted small">
+        Subagents · {counts}
+        {left > 0 ? ` · ${left} more` : ''}
+      </div>
+      <ul class="recent">
+        {rows.map((r, i) => (
+          <li key={`${r.startedAt}-${i}`} class={`run-${r.status}`} title={[r.type, r.background ? 'in the background' : '', r.toolUses ? `${r.toolUses} tool calls` : ''].filter(Boolean).join(' · ')}>
+            <span class="mark">{RUN_MARK[r.status]}</span>
+            <span class="what">{r.label}</span>
+            <span class="muted when">
+              {r.tokens ? `${fmtTokens(r.tokens)} · ` : ''}
+              {r.status === 'failed' && !r.endedAt ? 'failed' : fmtDuration((r.endedAt ?? now) - r.startedAt)}
+            </span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -309,6 +373,8 @@ function Card({
   // Kvali can take you to agents that run in a terminal or an editor panel.
   const canGoTo = s.agent !== 'progress-file' && s.agent !== 'antigravity' && s.host !== 'app';
   const transcript = s.sources[0] && !/\.db$/i.test(s.sources[0]) ? s.sources[0] : undefined;
+  // A session that works or waits for you stays: it is the one you want to see.
+  const canHide = !working && s.status !== 'waiting';
 
   return (
     <article class={`card s-${s.status} agent-${s.agent}`}>
@@ -322,6 +388,11 @@ function Card({
         <time class="muted" title={new Date(s.updatedAt).toLocaleString()}>
           {fmtAgo(s.updatedAt, now)}
         </time>
+        {canHide && (
+          <button class="icon-btn hide" title="Hide this session until it is active again" aria-label="Hide this session" onClick={() => post({ type: 'dismiss', keys: [s.key] })}>
+            <CloseIcon />
+          </button>
+        )}
       </div>
 
       <h3 class="title" title={s.title}>
@@ -329,6 +400,7 @@ function Card({
       </h3>
 
       {showDetail && <div class={`detail d-${s.status}${limited ? ' d-limit' : ''}`}>{s.statusDetail}</div>}
+      {s.goal && <GoalLine goal={s.goal} />}
       {limited && continueAt !== undefined && (
         <div class="detail d-limit">
           Kvali continues it at {fmtWhen(continueAt, now)}{' '}
@@ -345,6 +417,7 @@ function Card({
       )}
 
       {(working || s.status === 'stale') && <NowPanel s={s} step={step} now={now} />}
+      {s.subagents && <SubagentReport sub={s.subagents} now={now} />}
 
       <div class="meta">
         {tok !== undefined ? (
@@ -370,7 +443,7 @@ function Card({
             context <Meter value={ctxPct} label="Context window used" /> {ctxPct}%
           </span>
         )}
-        {s.activeSubagents ? <span>{s.activeSubagents} subagent{s.activeSubagents > 1 ? 's' : ''}</span> : null}
+        {s.activeSubagents && !s.subagents ? <span>{s.activeSubagents} subagent{s.activeSubagents > 1 ? 's' : ''}</span> : null}
         {s.model && <span class="muted model">{shortModel(s.model)}</span>}
       </div>
 
@@ -428,7 +501,10 @@ function Group({
 }) {
   const id = g.path ?? '';
   const open = !ui.collapsed.includes(id);
-  const active = g.sessions.filter((s) => s.status === 'working' || s.status === 'waiting').length;
+  const waiting = g.sessions.filter((s) => s.status === 'waiting').length;
+  const active = g.sessions.filter((s) => s.status === 'working').length;
+  // Finished sessions ("Idle", "Done") a project's one click hides; another × hides any that isn't running.
+  const finished = g.sessions.filter((s) => s.status === 'idle' || s.status === 'done');
   const toggle = () => setUi({ ...ui, collapsed: open ? [...ui.collapsed, id] : ui.collapsed.filter((c) => c !== id) });
   return (
     <section class="group">
@@ -438,6 +514,7 @@ function Group({
           <span class="group-line">
             <span class="name">{g.name}</span>
             {g.inWorkspace && <span class="badge">this workspace</span>}
+            {waiting > 0 && <span class="badge wait">{waiting} waiting</span>}
             {active > 0 && <span class="badge live">{active} active</span>}
           </span>
           <span class="muted small group-sub">
@@ -447,6 +524,13 @@ function Group({
           </span>
         </span>
       </button>
+      {open && finished.length >= 2 && (
+        <div class="group-tools">
+          <button class="link" title="Hide this project's finished sessions until they are active again" onClick={() => post({ type: 'dismiss', keys: finished.map((s) => s.key) })}>
+            Hide {finished.length} finished
+          </button>
+        </div>
+      )}
       {open &&
         g.sessions.map((s) => (
           <Card
@@ -537,6 +621,12 @@ function Empty({ hours, scope }: { hours: number; scope: Scope }) {
       <button class="btn" onClick={() => post({ type: 'command', command: 'kvali.addProgressProtocol' })}>
         Add progress protocol
       </button>
+      <p>
+        An agent works but doesn't show here?{' '}
+        <button class="link" onClick={() => post({ type: 'command', command: 'kvali.findAgents' })}>
+          Check where Kvali looks
+        </button>
+      </p>
       {scope === 'workspace' && (
         <p>
           <button class="link" onClick={() => post({ type: 'setScope', scope: 'all' })}>
@@ -750,9 +840,16 @@ function App() {
   if (!st) return <div class="loading muted">Looking for agent sessions…</div>;
 
   const inWs = (s: AgentSession) => st.workspaceRoots.some((r) => pathWithin(s.projectPath, r));
-  const sessions = st.scope === 'workspace' ? st.snapshot.sessions.filter(inWs) : st.snapshot.sessions;
+  const inScope = st.scope === 'workspace' ? st.snapshot.sessions.filter(inWs) : st.snapshot.sessions;
+  // Hidden with its ×: until it changes again. Its tokens still count toward today.
+  const dismissed = st.dismissed ?? {};
+  const isHidden = (s: AgentSession) => dismissed[s.key] !== undefined && s.updatedAt <= dismissed[s.key]! && s.status !== 'working' && s.status !== 'waiting';
+  const sessions = inScope.filter((s) => !isHidden(s));
+  const hidden = inScope.filter(isHidden);
   const groups = groupByProject(sessions, st.workspaceRoots, now);
-  const today = todayUsage(sessions, now);
+  const today = todayUsage(inScope, now);
+  // In "Workspace", a session elsewhere that waits for you is still worth a line.
+  const waitingElsewhere = st.scope === 'workspace' ? st.snapshot.sessions.filter((s) => s.status === 'waiting' && !inWs(s)).length : 0;
   const autoPlans = st.setup === 'on';
   const needsRepair = st.setup === 'on' && st.detected.includes('Claude Code') && st.claudeMode === 'none';
 
@@ -802,10 +899,50 @@ function App() {
         </aside>
       )}
       {st.phoneCard && st.phone ? <PhoneCard phone={st.phone} /> : <PhoneRow phone={st.phone} />}
+      {waitingElsewhere > 0 && (
+        <div class="elsewhere">
+          <StatusIcon status="waiting" />
+          {waitingElsewhere} session{waitingElsewhere === 1 ? '' : 's'} in other projects {waitingElsewhere === 1 ? 'waits' : 'wait'} for you{' '}
+          <button class="link" onClick={() => post({ type: 'setScope', scope: 'all' })}>
+            Show
+          </button>
+        </div>
+      )}
+      {st.snapshot.unseen?.map((u) => (
+        <div class="unseen" key={u.agent}>
+          <span>
+            ⚠ {u.label} keeps writing to its folder, but Kvali shows none of its sessions.{' '}
+            <button class="link" onClick={() => post({ type: 'command', command: 'kvali.findAgents' })}>
+              Check why
+            </button>
+          </span>
+        </div>
+      ))}
       <Counts sessions={sessions} />
       <Limits limits={st.snapshot.limits} now={now} />
 
-      {groups.length === 0 ? <Empty hours={st.activeWindowHours} scope={st.scope} /> : groups.map((g) => <Group key={g.path ?? ''} g={g} now={now} ui={ui} setUi={setUi} showCost={st.showCost} autoPlans={autoPlans} scheduled={st.scheduled ?? {}} />)}
+      {groups.length === 0 && hidden.length === 0 ? (
+        <Empty hours={st.activeWindowHours} scope={st.scope} />
+      ) : (
+        groups.map((g) => <Group key={g.path ?? ''} g={g} now={now} ui={ui} setUi={setUi} showCost={st.showCost} autoPlans={autoPlans} scheduled={st.scheduled ?? {}} />)
+      )}
+
+      {groups.length > 0 && (
+        <p class="find-line muted small">
+          <button class="link" onClick={() => post({ type: 'command', command: 'kvali.findAgents' })}>
+            Can't see your agent?
+          </button>
+        </p>
+      )}
+
+      {hidden.length > 0 && (
+        <p class="hidden-line muted small">
+          {hidden.length} hidden session{hidden.length === 1 ? '' : 's'}: each shows again when it is active.{' '}
+          <button class="link" onClick={() => post({ type: 'undismiss', keys: hidden.map((s) => s.key) })}>
+            Show {hidden.length === 1 ? 'it' : 'them'}
+          </button>
+        </p>
+      )}
 
       {needsRepair && (
         <aside class="tip">

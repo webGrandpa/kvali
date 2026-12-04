@@ -82,6 +82,35 @@ export interface Activity {
   endedAt?: number;
 }
 
+/** A subagent the session started: what it was asked to do and how it went. */
+export interface SubagentRun {
+  /** What it was asked to do, in the agent's words ("Review the auth module"). */
+  label: string;
+  /** Its kind: "Explore", "general-purpose", a custom agent's name. */
+  type?: string;
+  status: 'running' | 'done' | 'failed' | 'stopped';
+  /** It ran in the background while the session went on. */
+  background?: boolean;
+  startedAt: number;
+  endedAt?: number;
+  tokens?: number;
+  toolUses?: number;
+}
+
+export interface SessionGoal {
+  /** The condition, as set with `/goal` ("all tests in test/auth pass"). */
+  condition: string;
+  /** `active` while the session works toward it; `met` or `failed` once a check decided. */
+  state: 'active' | 'met' | 'failed';
+  /** The check's last word on it: why it is not met yet, why it was met, or why it can't be. */
+  reason?: string;
+  /** Checks so far. */
+  checks?: number;
+  /** When it was set, and when the last check spoke. */
+  setAt: number;
+  at: number;
+}
+
 export interface DailyUsage {
   tokens: number;
   costUsd: number;
@@ -169,6 +198,16 @@ export interface AgentSession {
   rateLimits?: RateLimitWindow[];
   /** Number of subagents that were active recently. */
   activeSubagents?: number;
+  /**
+   * The subagents of the person's latest request, and any still at work from before: oldest
+   * first, at most the last few (`more` says how many earlier ones are left out).
+   */
+  subagents?: { runs: SubagentRun[]; more: number };
+  /**
+   * The condition the session works toward (Claude Code's `/goal`): the agent goes on until a
+   * check finds it met. A met or failed goal shows until the person's next request.
+   */
+  goal?: SessionGoal;
   turns?: number;
   /** Files the session was read from (for "open transcript"). */
   sources: string[];
@@ -181,6 +220,32 @@ export interface Snapshot {
   limits?: AgentLimits[];
   /** Per-agent errors, surfaced in the UI instead of crashing it. */
   errors: { agent: AgentId; message: string }[];
+  /**
+   * Agents that keep writing into their folders while Kvali shows none of their sessions: a sign
+   * that it misses them, so the panel offers "Can't see your agent?".
+   */
+  unseen?: { agent: AgentId; label: string }[];
+}
+
+/** One place an agent's sessions are looked for: whether it exists, and when it was last written. */
+export interface AgentPlace {
+  path: string;
+  exists: boolean;
+  /** When the newest file in it (a few folders deep) was written. */
+  newestMs?: number;
+  /** Kvali watches it, so a change shows at once. */
+  watched: boolean;
+}
+
+/** What "Can't see your agent?" finds for one agent. */
+export interface AgentCheck {
+  agent: AgentId;
+  label: string;
+  /** Turned off in `kvali.agents.disabled`. */
+  disabled: boolean;
+  /** Its sessions Kvali shows now. */
+  sessions: number;
+  places: AgentPlace[];
 }
 
 /** Whether Kvali's hooks are present in an agent's settings. */

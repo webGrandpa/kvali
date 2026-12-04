@@ -126,3 +126,65 @@ test('Antigravity: tagged user input gives the title, model and project (no git 
   assert.equal(s.projectPath, '/data/apps/fitness/src', 'common ancestor of the folders the agent used');
   assert.equal(s.activity?.label, 'Reading home');
 });
+
+test('Antigravity CLI (agy): title and run status from its summaries, tokens from its steps, subagents on the parent', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const home = tmpHome();
+  const clock = new Clock('2026-12-04T10:00:00.000Z');
+  const app = path.join(home, '.gemini', 'antigravity');
+  const PARENT = 'c86c6c9a-0556-4a8e-897d-28a42642a657';
+  const CHILD = '038dea70-8234-444e-80f0-4d1712908615';
+  const step = (i: number, extra: Record<string, unknown>) => ({ step_index: i, created_at: clock.iso(i * 1_000).replace(/\.\d+Z$/, 'Z'), status: 'DONE', ...extra });
+  // What the CLI writes for the model's steps: the model, and the call's tokens.
+  const model = (i: number, input: number, output: number, cached: number, extra: Record<string, unknown> = {}) =>
+    step(i, { source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-4-carbon-medium', input_tokens: input, output_tokens: output, cache_read_tokens: cached, ...extra });
+  writeJsonl(path.join(app, 'brain', PARENT, '.system_generated', 'logs', 'transcript.jsonl'), [
+    step(0, { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\nThe booking page looks broken on phones\n</USER_REQUEST>' }),
+    model(1, 22_687, 1_721, 0, { tool_calls: [call('read_file', { AbsolutePath: '/work/clinic/src/booking.tsx', toolAction: 'Reading the booking page' })] }),
+    step(2, { source: 'MODEL', type: 'GENERIC', content: '…' }),
+    model(3, 1_200, 300, 23_000, { tool_calls: [call('invoke_subagent', { Role: 'Mobile View Inspector', toolAction: 'Asking a browser agent' })] }),
+  ]);
+  writeText(
+    path.join(app, 'brain', PARENT, '.system_generated', 'subagents', `${CHILD}.json`),
+    JSON.stringify({ conversationId: CHILD, subagentDescriptor: { typeName: 'browser', role: 'Mobile View Inspector' }, state: 'SUBAGENT_STATE_ALIVE', spawnStepIndex: 3 }),
+  );
+  writeJsonl(path.join(app, 'brain', CHILD, '.system_generated', 'logs', 'transcript.jsonl'), [
+    step(4, { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Check the booking page at 390px' }),
+    model(5, 11_351, 52, 0),
+    model(6, 5_050, 715, 18_779),
+  ]);
+  const db = new DatabaseSync(path.join(app, 'conversation_summaries.db'));
+  db.exec(
+    "CREATE TABLE conversation_summaries (conversation_id text, title text NOT NULL DEFAULT '', status text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false, parent_conversation_id text NOT NULL DEFAULT '', workspace_uris text NOT NULL, last_modified_time datetime NOT NULL, PRIMARY KEY (conversation_id))",
+  );
+  const at = (ms: number) => new Date(ms).toISOString().replace('T', ' ').replace('Z', '000+00:00');
+  const put = db.prepare('INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, status, parent_conversation_id, workspace_uris, last_modified_time) VALUES (?, ?, ?, ?, ?, ?)');
+  put.run(PARENT, 'Local Host Mobile View Issue', 'CASCADE_RUN_STATUS_RUNNING', '', '["file:///work/clinic"]', at(clock.t + 3_500));
+  put.run(CHILD, '', 'CASCADE_RUN_STATUS_IDLE', PARENT, '["file:///work/clinic"]', at(clock.t + 6_500));
+
+  // Ten minutes after its last step: the transcript alone would say "Paused"; the CLI says it runs.
+  clock.advance(10 * 60_000);
+  const engine = engineFor(new AntigravityAdapter(), home, clock);
+  let s = await only(engine);
+  assert.equal(s.title, 'Local Host Mobile View Issue');
+  assert.equal(s.titleFromPrompt, undefined, "the conversation's own title");
+  assert.equal(s.projectPath, '/work/clinic');
+  assert.equal(s.status, 'working');
+  assert.equal(s.model, 'gemini-4-carbon-medium');
+  assert.deepEqual(s.tokens && [s.tokens.input, s.tokens.output, s.tokens.cacheRead], [22_687 + 1_200 + 11_351 + 5_050, 1_721 + 300 + 52 + 715, 23_000 + 18_779], "the subagent's tokens count too");
+  assert.deepEqual(s.context, { used: 1_200 + 23_000, window: 1_048_576 });
+  assert.deepEqual(
+    s.subagents?.runs.map((r) => [r.label, r.type, r.status, r.tokens]),
+    [['Mobile View Inspector', 'browser', 'done', 11_351 + 52 + 5_050 + 715 + 18_779]],
+    'listed on its parent, not a card of its own',
+  );
+
+  // The run ends: idle at once, where the transcript alone would wait minutes.
+  appendJsonl(path.join(app, 'brain', PARENT, '.system_generated', 'logs', 'transcript.jsonl'), [{ ...model(7, 900, 120, 24_000), created_at: clock.iso(0).replace(/\.\d+Z$/, 'Z') }]);
+  put.run(PARENT, 'Local Host Mobile View Issue', 'CASCADE_RUN_STATUS_IDLE', '', '["file:///work/clinic"]', at(clock.t + 500));
+  clock.advance(1_000);
+  s = await only(engine);
+  assert.equal(s.status, 'idle');
+  assert.equal(s.statusDetail, undefined);
+  db.close();
+});

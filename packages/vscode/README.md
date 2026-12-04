@@ -8,7 +8,8 @@
 
 - **Progress to 100%** from the agent's own plan (Claude Code Tasks, Codex `update_plan`, Gemini `write_todos`, Antigravity `task.md`, Copilot `update_todo`, Cline's focus chain, Roo Code's todo list, OpenCode's `todowrite`, or the [progress protocol](https://github.com/webGrandpa/kvali/blob/main/docs/PROTOCOL.md)).
 - **Time left**: "~20m left", from how long the plan's earlier steps took.
-- **What it is doing right now**: the step, the tool or command, and for how long.
+- **What it is doing right now**: the step, the tool or command, and for how long. Agents, commands and monitors Claude Code left running in the background count as work until they end.
+- **Goals and subagents**: a Claude Code session's `/goal` with the last check's word on it, and a short report of its subagents: what each was asked, how it went, its tokens and time.
 - **Needs you**: permission prompts and questions in the status bar and as notifications, including OS notifications when the editor is in the background.
 - **Going in circles**: the same action failing again and again with the same error is flagged, with the tokens it cost.
 - **Go to agent**: one click from a card or a notification to the terminal, window or panel the agent runs in.
@@ -16,7 +17,8 @@
 - **Tokens and API value** per session, project and day, with context-window usage. Anthropic prices are built in; set `kvali.pricing` for other models.
 - **Plan limits with a forecast**: 5-hour and weekly usage of Claude Code (with Kvali's plugin) and Codex subscriptions, and when each runs out at the current pace.
 - **Share your week**: your agents' last seven days as an image to post on X or LinkedIn, counts only.
-- **All projects in one place**, this workspace first. **Resume** a finished Claude Code or Codex session in a terminal with one click.
+- **All projects in one place**: the sessions that wait for you first, then this workspace. Hide a finished card with its ×, until it is active again. **Resume** a finished Claude Code or Codex session in a terminal with one click.
+- **Can't see your agent?** One command shows where Kvali looks for each agent's sessions, what it found, and what to do about it.
 
 Everything is local and read-only, with no telemetry. Kvali sends nothing anywhere unless you turn on phone notifications, and then only short status lines (agent, project, step, progress), never code or prompts. See the [privacy notes](https://github.com/webGrandpa/kvali/blob/main/PRIVACY.md).
 
@@ -27,7 +29,7 @@ Everything is local and read-only, with no telemetry. Kvali sends nothing anywhe
 | Claude Code | ✓ | ✓ | ✓ | ✓ with the plugin | ✓ exact, with the plugin |
 | Codex | ✓ | ✓ | custom prices | ✓ | — |
 | Gemini CLI | ✓ | ✓ | custom prices | — | ✓ |
-| Antigravity | ✓ | — | — | — | ✓ |
+| Antigravity (IDE, `agy` CLI) | ✓ | ✓ with the CLI | custom prices | — | ✓ |
 | GitHub Copilot (CLI, VS Code chats on its runtime) | ✓ | ✓ | ✓ | — | ✓ exact |
 | Cline | ✓ | ✓ | ✓ | — | ✓ |
 | Roo Code | ✓ | ✓ | ✓ | — | ✓ |

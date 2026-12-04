@@ -131,6 +131,12 @@ test('format helpers', () => {
       ['api', false, 1],
     ],
   );
+  // A session that waits for you puts its project first, even before this workspace's.
+  const waiting = { ...s('4', '/w/docs', 0), status: 'waiting' as const };
+  assert.deepEqual(
+    groupByProject([s('1', '/w/api', 5), s('3', '/w/web', 9), waiting], ['/w/web'], Date.now()).map((g) => g.name),
+    ['docs', 'web', 'api'],
+  );
 });
 
 test('Progress file protocol: front matter, derived status and staleness', async () => {

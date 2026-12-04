@@ -488,6 +488,10 @@ abstract class OpenCodeFamilyAdapter implements Adapter {
     return path.join(ctx.env.XDG_DATA_HOME || path.join(ctx.home, '.local', 'share'), this.app);
   }
 
+  searchPaths(ctx: AdapterContext): string[] {
+    return [this.databaseFile(ctx)];
+  }
+
   databaseFile(ctx: AdapterContext): string {
     if (this.options.dbFile) return this.options.dbFile;
     const override = ctx.env[this.dbEnv];

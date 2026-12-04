@@ -174,7 +174,10 @@ export function groupByProject(sessions: readonly AgentSession[], workspaceRoots
       g.today.costUsd += d.costUsd;
     }
   }
+  // A project with a session that waits for you comes first, wherever it is; then this workspace's.
+  const waits = (g: ProjectGroup) => g.sessions.some((s) => s.status === 'waiting');
   return [...groups.values()].sort((a, b) => {
+    if (waits(a) !== waits(b)) return waits(a) ? -1 : 1;
     if (a.inWorkspace !== b.inWorkspace) return a.inWorkspace ? -1 : 1;
     const la = Math.max(...a.sessions.map((s) => s.updatedAt));
     const lb = Math.max(...b.sessions.map((s) => s.updatedAt));

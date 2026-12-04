@@ -14,7 +14,7 @@ import { parseChecklist } from '../src/util/checklist.ts';
 import { writeFileSafely } from '../src/util/files.ts';
 import { JsonlTail, MAX_LINE_BYTES } from '../src/util/jsonl.ts';
 import { cleanText, stripInjectedTags } from '../src/util/text.ts';
-import { ClaudeCodeAdapter } from '../src/adapters/claude-code.ts';
+import { ClaudeCodeAdapter, isLongLived, taskNotices } from '../src/adapters/claude-code.ts';
 import { MAX_PROGRESS_FILES, ProgressFileAdapter } from '../src/adapters/progress-file.ts';
 import { formatPush, pushAgentLabel } from '../src/phone.ts';
 import { cleanSession, mergeProgressFiles } from '../src/engine.ts';
@@ -113,6 +113,14 @@ test('Price patterns and injected tags are read in linear time', () => {
   assert.ok(timed(() => globMatch('*a*a*a*a*a*a*a*z', 'a'.repeat(60))) < 50);
   assert.equal(stripInjectedTags('hi <system-reminder>x</system-reminder>there <command-name>/fix</command-name>'), 'hi there /fix');
   assert.ok(timed(() => stripInjectedTags('<system-reminder>'.repeat(40_000))) < 200, 'unclosed tags do not make it slow');
+});
+
+test('Background commands and task notices are read in linear time', () => {
+  assert.ok(timed(() => isLongLived(`tsc ${' '.repeat(200_000)}x`)) < 50, 'a long command is read only where a server is named');
+  assert.ok(timed(() => isLongLived(`${'tail -n 1 '.repeat(200)}x`)) < 50);
+  assert.ok(timed(() => isLongLived(`${'vite '.repeat(400)}`)) < 50);
+  assert.ok(timed(() => taskNotices('<task-notification><task-id>'.repeat(20_000))) < 300, 'unclosed notices do not make it slow');
+  assert.deepEqual(taskNotices('<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>'), [{ id: 'b1', status: 'completed', tokens: undefined, toolUses: undefined }]);
 });
 
 test('A transcript line that is huge, or a record its reader cannot take, never stops the rest', async () => {

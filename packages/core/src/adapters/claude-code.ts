@@ -14,15 +14,17 @@
  * or the older TodoWrite tool. Tokens are summed from `message.usage`, de-duplicated
  * by message id because Claude Code writes one line per content block.
  *
- * Agents and workflows started in the background keep the session working after its turn
- * ends: from the call's `async_launched` result until their `<task-notification>` arrives.
+ * Work left running in the background keeps the session working after its turn ends, from the
+ * call's result until Claude Code reports its end in a `<task-notification>` (or the model stops
+ * it): agents and workflows, commands, and monitors (until their deadline at the latest). A
+ * command that runs until stopped (a server, a watcher) is what the work made, not work going on.
  */
 import path from 'node:path';
 import type { Adapter, AdapterContext } from '../adapter.ts';
 import { SOON_MS, isolated, staleness } from '../adapter.ts';
-import type { Activity, AgentSession, DailyUsage, PulsePhase, TaskItem, TaskStatus, TokenUsage } from '../model.ts';
+import type { Activity, AgentSession, DailyUsage, PulsePhase, SessionGoal, SubagentRun, TaskItem, TaskStatus, TokenUsage } from '../model.ts';
 import { addTokens, emptyTokens, progressOf, totalTokens } from '../model.ts';
-import { findGitRoot, listDir, readJsonSafe, statSafe } from '../util/fs.ts';
+import { findGitRoot, listDir, readHeadSafe, readJsonSafe, statSafe } from '../util/fs.ts';
 import { JsonlTail } from '../util/jsonl.ts';
 import { TaskTimer } from '../util/task-timer.ts';
 import { contentText, errorMessage, firstLine, stripInjectedTags, summarizeCommand, truncate } from '../util/text.ts';
@@ -115,10 +117,16 @@ interface ClaudeState {
   pulse?: PulseFile & { mtimeMs: number };
   subagents: Map<string, { tail: JsonlTail }>;
   /**
-   * Agents and workflows the session started in the background that have not reported back.
-   * Claude Code tells the session each one's end in a `<task-notification>`, which wakes it.
+   * Work the session started in the background that has not reported back. Claude Code tells
+   * the session each one's end in a `<task-notification>`, which wakes it.
    */
-  background: Map<string, { kind: 'agent' | 'workflow'; label: string; startedAt: number }>;
+  background: Map<string, BackgroundTask>;
+  /** The subagents the session started, oldest first (the last few dozen). */
+  runs: SubRun[];
+  /** When the person's latest request came. */
+  requestAt?: number;
+  /** The session's goal (`/goal`), from Claude Code's `goal_status` records. */
+  goal?: SessionGoal;
   /** Actions that keep failing the same way. */
   loops: LoopWatch;
   timer: TaskTimer;
@@ -170,32 +178,123 @@ const TASK_NOTIFICATION = /<task-notification>([\s\S]*?)(?:<\/task-notification>
 /** Notification statuses that do not end the task. */
 const STILL_RUNNING = new Set(['running', 'pending', 'waiting', 'blocked']);
 
-/** The background tasks a message reports as ended (completed, failed, killed, ...). */
-export function endedBackgroundTasks(text: string): string[] {
-  const ids: string[] = [];
+export interface TaskNotice {
+  id: string;
+  /** `completed`, `failed`, `killed`, ...; none for a monitor's event, which does not end it. */
+  status?: string;
+  /** An agent's usage, when the notice reports it. */
+  tokens?: number;
+  toolUses?: number;
+}
+
+const tagNumber = (body: string, tag: 'subagent_tokens' | 'tool_uses'): number | undefined => {
+  const v = (tag === 'subagent_tokens' ? /<subagent_tokens>(\d+)<\/subagent_tokens>/ : /<tool_uses>(\d+)<\/tool_uses>/).exec(body)?.[1];
+  return v === undefined ? undefined : Number(v);
+};
+
+/** The `<task-notification>` blocks of a message: whose, its status, an agent's usage. */
+export function taskNotices(text: string): TaskNotice[] {
+  const out: TaskNotice[] = [];
   for (const m of text.matchAll(TASK_NOTIFICATION)) {
     const body = m[1] ?? '';
     const id = /<task-id>([^<]+)<\/task-id>/.exec(body)?.[1]?.trim();
-    const status = /<status>([^<]*)<\/status>/.exec(body)?.[1]?.trim().toLowerCase();
-    if (id && status && !STILL_RUNNING.has(status)) ids.push(id);
+    if (!id) continue;
+    const status = /<status>([^<]*)<\/status>/.exec(body)?.[1]?.trim().toLowerCase() || undefined;
+    out.push({ id, status, tokens: tagNumber(body, 'subagent_tokens'), toolUses: tagNumber(body, 'tool_uses') });
   }
-  return ids;
+  return out;
 }
 
-/** "2 background agents", "1 workflow", "2 background agents and 1 workflow". */
-function backgroundLabel(tasks: Iterable<{ kind: 'agent' | 'workflow' }>): string {
-  let agents = 0;
-  let workflows = 0;
-  for (const t of tasks) {
-    if (t.kind === 'workflow') workflows += 1;
-    else agents += 1;
-  }
-  const parts = [
-    agents ? `${agents} background agent${agents > 1 ? 's' : ''}` : '',
-    workflows ? `${workflows} workflow${workflows > 1 ? 's' : ''}` : '',
-  ].filter(Boolean);
-  return parts.join(' and ');
+/** A subagent the session started (the Agent tool, Task in older versions). */
+interface SubRun extends SubagentRun {
+  /** The call that started it. */
+  callId: string;
+  /** Its agent id, once known: what its notification and a stop name it by. */
+  agentId?: string;
 }
+/** Subagents kept per session, and shown on its card. */
+const RUNS_KEPT = 40;
+const RUNS_SHOWN = 5;
+/** A goal is checked when the model stops; the check takes a model call. */
+const GOAL_CHECK_MS = 2 * 60_000;
+
+type BackgroundKind = 'agent' | 'workflow' | 'command' | 'monitor';
+
+interface BackgroundTask {
+  kind: BackgroundKind;
+  label: string;
+  startedAt: number;
+  /** A monitor's deadline (and a little for its notice): Claude Code stops it then. */
+  until?: number;
+  /** A command's output file: its writes are a sign of life, its first lines tell a server apart. */
+  outputFile?: string;
+  outputAt?: number;
+  /** How much of the output file's start was read. */
+  headRead?: number;
+}
+
+const BACKGROUND_NOUNS: Record<BackgroundKind, [string, string]> = {
+  agent: ['background agent', 'background agents'],
+  workflow: ['workflow', 'workflows'],
+  command: ['background command', 'background commands'],
+  monitor: ['monitor', 'monitors'],
+};
+
+/** "2 background agents", "1 workflow", "1 background command and 1 monitor". */
+export function backgroundLabel(tasks: Iterable<{ kind: BackgroundKind }>): string {
+  const n: Record<BackgroundKind, number> = { agent: 0, workflow: 0, command: 0, monitor: 0 };
+  for (const t of tasks) n[t.kind] += 1;
+  const parts = (Object.keys(BACKGROUND_NOUNS) as BackgroundKind[])
+    .filter((k) => n[k] > 0)
+    .map((k, i) => {
+      const noun = BACKGROUND_NOUNS[k][n[k] === 1 ? 0 : 1];
+      // Once is enough: "2 background agents and 1 command".
+      return `${n[k]} ${i > 0 ? noun.replace(/^background /, '') : noun}`;
+    });
+  return parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}` : (parts[0] ?? '');
+}
+
+/**
+ * Commands that run until stopped (servers, watchers, tunnels, log tails, endless loops):
+ * started in the background, they are what the work made, not work going on.
+ */
+const LONG_LIVED = new RegExp(
+  [
+    // A word of its own: `pnpm dev`, `npm run dev:web`, `npm start`, `ng serve`, `docker compose up`, `node server.js`.
+    String.raw`(?:^|[\s;&|(/"'=])(?:dev|serve|server|runserver|start|watch|watchexec|preview|up|listen|bootRun|spring-boot:run|emulators:start|port-forward|tunnel|ngrok|nodemon|uvicorn|gunicorn|hypercorn|daphne|streamlit|jupyter|http-server|live-server|browser-sync|redis-server|mongod|caddy|electron)(?=$|[\s;&|):"']|\.(?:[cm]?[jt]sx?|py|rb|go|sh)\b)`,
+    String.raw`\b(?:webpack-)?dev-server\b`,
+    String.raw`\bvite\b(?![.\w-])(?!\s+(?:build|optimize)\b)`,
+    String.raw`--(?:watch|reload|hot)|\btsc\b[^;&|]*\s-w\b`,
+    String.raw`\b(?:tail|logs|journalctl)\b[^;&|]*\s-\w*[fF]\b|--follow\b`,
+    String.raw`\bhttp\.server\b|\brails\s+s\b|\bphp\s+-S\b|\bflask\s+run\b`,
+    String.raw`\bwhile\s+(?:true|:)\s*;`,
+  ].join('|'),
+  'i',
+);
+/** ...unless it waits for something that ends: a CI run, a rollout. */
+const ENDS_ANYWAY = /\bgh\s+(?:run\s+watch|pr\s+checks)\b|\bkubectl\s+(?:rollout\s+status|wait)\b/i;
+
+/** A command that runs until stopped: a server, a watcher, a log tail. */
+export function isLongLived(command: string): boolean {
+  // What starts a server is said at the start; a long script after it would only cost time.
+  const c = command.slice(0, 2_000);
+  return LONG_LIVED.test(c) && !ENDS_ANYWAY.test(c);
+}
+
+/** What a server prints once it is up: an address to open, or that it listens. */
+const SERVING =
+  /\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):\d{2,5}\b|\blistening (?:on|at)\b|\b(?:server|app|service) (?:is )?(?:running|listening|started|ready)\b|\bready (?:on|in) \d|\bstarted (?:server|on port)\b|\brunning on https?:/i;
+/** A background command's output file, as Claude Code names it in the call's result. */
+const OUTPUT_FILE = /Output is being written to: (.+?[\\/]tasks[\\/][^\\/\s]+\.output)(?=\.?(?:\s|$))/;
+/** How much of a background command's output is read to tell a server apart. */
+const HEAD_BYTES = 16 << 10;
+/** A monitor's notice of its deadline may come a little after it. */
+const MONITOR_GRACE_MS = 60_000;
+
+/** The input of calls whose result may start background work, by their activity. */
+const CALL_INPUT = new WeakMap<Activity, { name: string; input: Record<string, unknown> }>();
+const BACKGROUND_CALLS = new Set(['Bash', 'PowerShell', 'Monitor']);
+const PLAN_TOOLS = new Set(['TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet']);
 
 function normStatus(s: unknown): TaskStatus {
   switch (s) {
@@ -244,6 +343,8 @@ export function describeClaudeTool(name: string, input: Record<string, unknown>,
       return { kind: 'tool', label: 'WebFetch', detail: typeof input.url === 'string' ? truncate(input.url, 70) : undefined, startedAt: at };
     case 'WebSearch':
       return { kind: 'tool', label: 'WebSearch', detail: typeof input.query === 'string' ? truncate(input.query, 70) : undefined, startedAt: at };
+    case 'Monitor':
+      return { kind: 'tool', label: 'Monitor', detail: typeof input.description === 'string' ? truncate(input.description, 70) : undefined, startedAt: at };
     case 'Task':
     case 'Agent': {
       const d = input.description ?? input.subagent_type ?? input.name;
@@ -409,6 +510,7 @@ export class ClaudeCodeAdapter implements Adapter {
       turnOpen: false,
       subagents: new Map(),
       background: new Map(),
+      runs: [],
       loops: new LoopWatch(),
       timer: new TaskTimer((at) => addTaskDone(daily, at)),
       recent: [],
@@ -508,7 +610,9 @@ export class ClaudeCodeAdapter implements Adapter {
         const a = o.attachment;
         if (a?.type === 'queued_command') {
           const text = contentText(a.prompt);
-          if (text.includes('<task-notification>')) for (const id of endedBackgroundTasks(text)) st.background.delete(id);
+          if (text.includes('<task-notification>')) this.onNotices(st, text, ts ?? st.updatedAt);
+        } else if (a?.type === 'goal_status' && !o.isSidechain) {
+          this.onGoal(st, a, ts ?? st.updatedAt);
         }
         return;
       }
@@ -631,16 +735,190 @@ export class ClaudeCodeAdapter implements Adapter {
     st.turnEndedBy = by;
   }
 
+  /** Background work a call's result started or ended (`r` is what the tool returned). */
+  private trackBackground(
+    st: ClaudeState,
+    call: { name: string; input: Record<string, unknown> } | undefined,
+    block: Record<string, any> | undefined,
+    r: unknown,
+    ts: number,
+  ): void {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) return;
+    const res = r as Record<string, any>;
+    const input = call?.input ?? {};
+
+    // An agent or workflow started in the background: the call returns at once, the work goes on.
+    if (res.status === 'async_launched') {
+      if (res.error) return;
+      const agentId = typeof res.agentId === 'string' ? res.agentId : undefined;
+      const id = agentId ?? (typeof res.taskId === 'string' ? res.taskId : undefined);
+      const label = [res.description, res.workflowName, res.summary].find((v) => typeof v === 'string' && v.trim());
+      if (id) st.background.set(id, { kind: agentId ? 'agent' : 'workflow', label: label ? truncate(label, 60) : '', startedAt: ts });
+      return;
+    }
+
+    // A command in the background (asked for, moved there with Ctrl+B, or past its timeout). One
+    // that ends with the answer leaves nothing to wait for, nor does one that runs until stopped.
+    if (typeof res.backgroundTaskId === 'string') {
+      const command = typeof input.command === 'string' ? input.command : '';
+      if (res.backgroundEndsWithFinalResponse || isLongLived(command)) return;
+      const description = typeof input.description === 'string' && input.description.trim() ? input.description : undefined;
+      st.background.set(res.backgroundTaskId, {
+        kind: 'command',
+        label: truncate(description ?? summarizeCommand(command) ?? '', 60),
+        startedAt: ts,
+        outputFile: OUTPUT_FILE.exec(block ? contentText(block.content).slice(0, 4_000) : '')?.[1],
+      });
+      return;
+    }
+
+    // A monitor runs until its source ends or its deadline. A persistent one runs until stopped:
+    // the session is not at work for it.
+    if (typeof res.taskId === 'string' && typeof res.timeoutMs === 'number' && (call ? call.name === 'Monitor' : res.status === undefined)) {
+      if (res.persistent === true || !(res.timeoutMs > 0)) return;
+      st.background.set(res.taskId, {
+        kind: 'monitor',
+        label: typeof input.description === 'string' ? truncate(input.description, 60) : '',
+        startedAt: ts,
+        until: ts + res.timeoutMs + MONITOR_GRACE_MS,
+      });
+      return;
+    }
+
+    // Stopped on the model's word (TaskStop, KillShell before it): no notification follows.
+    if (typeof res.message === 'string') {
+      const stopped = typeof res.task_id === 'string' ? res.task_id : typeof res.shell_id === 'string' ? res.shell_id : undefined;
+      if (stopped) {
+        st.background.delete(stopped);
+        this.endRun(st, stopped, 'stopped', ts);
+        return;
+      }
+    }
+
+    // Its output read once it had ended (TaskOutput, BashOutput before it).
+    const task = res.task && typeof res.task === 'object' ? res.task : res;
+    const id = typeof task.task_id === 'string' ? task.task_id : typeof task.shellId === 'string' ? task.shellId : undefined;
+    if (id && typeof task.status === 'string' && !STILL_RUNNING.has(task.status.toLowerCase())) st.background.delete(id);
+  }
+
+  /** A subagent's call returned: it finished, failed, or goes on in the background. */
+  private onRunResult(st: ClaudeState, run: SubRun, block: Record<string, any>, r: unknown, ts: number): void {
+    const res = r && typeof r === 'object' && !Array.isArray(r) ? (r as Record<string, any>) : {};
+    if (typeof res.agentId === 'string') run.agentId = res.agentId;
+    if (res.status === 'async_launched' && block.is_error !== true) {
+      run.background = true;
+      return;
+    }
+    if (res.status === 'remote_launched') {
+      // It runs in the cloud, where Kvali can't follow it.
+      st.runs.splice(st.runs.indexOf(run), 1);
+      return;
+    }
+    const text = contentText(block.content);
+    run.endedAt = ts;
+    if (block.is_error === true) {
+      run.status = /interrupted|cancell?ed|aborted|stopped/i.test(text) ? 'stopped' : 'failed';
+      return;
+    }
+    run.status = 'done';
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+    const fromText = (re: RegExp) => {
+      const v = re.exec(text)?.[1];
+      return v === undefined ? undefined : Number(v);
+    };
+    run.tokens = num(res.totalTokens) ?? fromText(/subagent_tokens: (\d+)/);
+    run.toolUses = num(res.totalToolUseCount) ?? fromText(/\btool_uses: (\d+)/);
+  }
+
+  /** Background work reporting back: what ended, and how an agent's run went. */
+  private onNotices(st: ClaudeState, text: string, ts: number): void {
+    for (const n of taskNotices(text)) {
+      if (n.status === undefined || STILL_RUNNING.has(n.status)) continue;
+      st.background.delete(n.id);
+      const run = this.endRun(st, n.id, n.status === 'completed' ? 'done' : n.status === 'failed' ? 'failed' : 'stopped', ts);
+      if (run) {
+        run.tokens = n.tokens ?? run.tokens;
+        run.toolUses = n.toolUses ?? run.toolUses;
+      }
+    }
+  }
+
+  private endRun(st: ClaudeState, agentId: string, status: SubRun['status'], at: number): SubRun | undefined {
+    const run = st.runs.find((r) => r.agentId === agentId && r.status === 'running');
+    if (run) {
+      run.status = status;
+      run.endedAt = at;
+    }
+    return run;
+  }
+
+  /** Claude Code's `goal_status` records: a goal set, checked, met, given up, or cleared. */
+  private onGoal(st: ClaudeState, a: Record<string, any>, ts: number): void {
+    if (typeof a.condition !== 'string' || !a.condition.trim()) return;
+    const condition = truncate(a.condition.replace(/\s+/g, ' ').trim(), 300);
+    const reason = typeof a.reason === 'string' && a.reason.trim() ? firstLine(a.reason, 160) : undefined;
+    const same = st.goal?.condition === condition ? st.goal : undefined;
+    if (a.sentinel === true) {
+      // Set (not met), or no longer in force (met: cleared with /goal clear, or replaced).
+      if (a.met === true) {
+        if (same) st.goal = undefined;
+      } else if (same?.state !== 'active') {
+        st.goal = { condition, state: 'active', checks: 0, setAt: ts, at: ts };
+      }
+      return;
+    }
+    const checks = typeof a.iterations === 'number' && Number.isFinite(a.iterations) ? a.iterations : (same?.checks ?? 0) + 1;
+    const setAt = same?.setAt ?? ts;
+    if (a.failed === true) st.goal = { condition, state: 'failed', reason, checks, setAt, at: ts };
+    else if (a.met === true) st.goal = { condition, state: 'met', reason, checks, setAt, at: ts };
+    else st.goal = { condition, state: 'active', reason, checks, setAt, at: ts };
+  }
+
+  /** The latest request's subagents, and any still at work from before. */
+  private subagentsOf(st: ClaudeState): AgentSession['subagents'] {
+    const from = st.requestAt ?? 0;
+    const runs = st.runs
+      .filter((r) => r.startedAt >= from || r.status === 'running')
+      .map((r): SubagentRun => {
+        // Its end went unseen: the turn that waited for it is over, or it is no longer at work.
+        const lost = r.status === 'running' && (r.background ? r.agentId !== undefined && !st.background.has(r.agentId) : !st.turnOpen);
+        return {
+          label: r.label,
+          type: r.type,
+          status: lost ? 'stopped' : r.status,
+          background: r.background,
+          startedAt: r.startedAt,
+          endedAt: r.endedAt,
+          tokens: r.tokens,
+          toolUses: r.toolUses,
+        };
+      });
+    if (!runs.length) return undefined;
+    return { runs: runs.slice(-RUNS_SHOWN), more: Math.max(0, runs.length - RUNS_SHOWN) };
+  }
+
   private onToolUse(st: ClaudeState, block: Record<string, any>, ts: number): void {
     const name = String(block.name ?? 'tool');
     const input = (block.input && typeof block.input === 'object' ? block.input : {}) as Record<string, any>;
     const act = describeClaudeTool(name, input, st.cwd, ts);
     if (typeof block.id === 'string') st.open.set(block.id, act);
+    if (BACKGROUND_CALLS.has(name)) CALL_INPUT.set(act, { name, input });
+    if ((name === 'Agent' || name === 'Task') && typeof block.id === 'string') {
+      const d = [input.description, input.name, input.subagent_type].find((v) => typeof v === 'string' && v.trim());
+      st.runs.push({
+        callId: block.id,
+        label: d ? truncate(d, 60) : 'Subagent',
+        type: typeof input.subagent_type === 'string' && input.subagent_type ? truncate(input.subagent_type, 40) : undefined,
+        status: 'running',
+        background: input.run_in_background === true || undefined,
+        startedAt: ts,
+      });
+      if (st.runs.length > RUNS_KEPT) st.runs.splice(0, st.runs.length - RUNS_KEPT);
+    }
     st.activity = act;
     st.turnSteps += 1;
     st.turnStartedAt ??= ts;
-    const planTool = name === 'TodoWrite' || (name.startsWith('Task') && name !== 'Task');
-    if (!planTool) {
+    if (!PLAN_TOOLS.has(name)) {
       st.recent.unshift(act);
       if (st.recent.length > 6) st.recent.length = 6;
       st.timer.step();
@@ -682,8 +960,9 @@ export class ClaudeCodeAdapter implements Adapter {
     const content = m.content;
 
     if (Array.isArray(content) && content.some((b: any) => b?.type === 'tool_result')) {
-      for (const b of content) {
-        if (b?.type !== 'tool_result') continue;
+      const results = content.filter((b: any) => b?.type === 'tool_result');
+      let single: { call: { name: string; input: Record<string, unknown> } | undefined; block: Record<string, any> } | undefined;
+      for (const b of results) {
         const pending = st.pendingCreates.get(b.tool_use_id);
         if (pending) {
           let id = o.toolUseResult?.task?.id;
@@ -703,15 +982,12 @@ export class ClaudeCodeAdapter implements Adapter {
           st.loops.observe(loopKey(done), done, b.is_error === true ? contentText(b.content) || 'error' : undefined, ts, totalTokens(st.tokens));
         }
         st.open.delete(b.tool_use_id);
+        if (results.length === 1) single = { call: done ? CALL_INPUT.get(done) : undefined, block: b };
+        const run = st.runs.find((r) => r.callId === b.tool_use_id && r.status === 'running' && r.agentId === undefined);
+        if (run) this.onRunResult(st, run, b, results.length === 1 ? o.toolUseResult : undefined, ts);
       }
-      // An agent or workflow started in the background: the call returns at once, the work goes on.
-      const launched = o.toolUseResult;
-      if (launched && typeof launched === 'object' && launched.status === 'async_launched' && !launched.error) {
-        const agentId = typeof launched.agentId === 'string' ? launched.agentId : undefined;
-        const id = agentId ?? (typeof launched.taskId === 'string' ? launched.taskId : undefined);
-        const label = [launched.description, launched.workflowName, launched.summary].find((v) => typeof v === 'string' && v.trim());
-        if (id) st.background.set(id, { kind: agentId ? 'agent' : 'workflow', label: label ? truncate(label, 60) : '', startedAt: ts });
-      }
+      // Claude Code writes each result on its own line, with what the tool returned.
+      if (single?.block.is_error !== true) this.trackBackground(st, single?.call, single?.block, o.toolUseResult, ts);
       st.phase = st.open.size > 0 ? 'tool' : 'working';
       st.phaseAt = ts;
       return;
@@ -722,7 +998,7 @@ export class ClaudeCodeAdapter implements Adapter {
     // works again; the model's answer opens the turn.
     const notice = raw.includes('<task-notification>');
     if (notice) {
-      for (const id of endedBackgroundTasks(raw)) st.background.delete(id);
+      this.onNotices(st, raw, ts);
       st.promptAt = ts;
       if (!st.turnOpen) {
         st.phase = 'working';
@@ -739,6 +1015,13 @@ export class ClaudeCodeAdapter implements Adapter {
       st.open.clear();
       st.loops.reset();
       this.endTurn(st, ts, undefined);
+      // The subagents the turn waited for stop with it; those in the background go on.
+      for (const r of st.runs) {
+        if (r.status === 'running' && !r.background) {
+          r.status = 'stopped';
+          r.endedAt = ts;
+        }
+      }
       return;
     }
     st.promptAt = ts;
@@ -748,6 +1031,9 @@ export class ClaudeCodeAdapter implements Adapter {
     const origin = o.origin?.kind;
     if (!isCommand && !notice && (origin === undefined || origin === 'human')) {
       st.firstPrompt ??= firstLine(text, 100);
+      st.requestAt = ts;
+      // A goal met or given up shows until the person asks for something new.
+      if (st.goal && st.goal.state !== 'active') st.goal = undefined;
       st.turns += 1;
       st.turnSteps = 0;
       st.turnStartedAt = ts;
@@ -833,6 +1119,19 @@ export class ClaudeCodeAdapter implements Adapter {
       }
     }
     for (const [, sub] of st.subagents) await sub.tail.read((rec) => this.onRecord(st, rec, ctx, true));
+
+    // Background commands: their output is a sign of life, and a server's first lines tell it apart.
+    for (const [id, b] of st.background) {
+      if (b.kind !== 'command' || !b.outputFile) continue;
+      const ost = await statSafe(b.outputFile);
+      if (!ost?.isFile()) continue;
+      if (ost.mtimeMs > b.startedAt) b.outputAt = ost.mtimeMs;
+      if ((b.headRead ?? 0) < Math.min(ost.size, HEAD_BYTES)) {
+        const head = await readHeadSafe(b.outputFile, HEAD_BYTES);
+        b.headRead = Math.min(ost.size, HEAD_BYTES);
+        if (head && SERVING.test(head)) st.background.delete(id);
+      }
+    }
   }
 
   /** The subscription's windows (account-wide), as any session's plugin reported them. */
@@ -939,33 +1238,55 @@ export class ClaudeCodeAdapter implements Adapter {
       }
     }
 
-    // The answer handed work to agents in the background: the session works until each one
-    // reports back (Claude Code then wakes it with the result).
+    // The answer left work running in the background: the session works until each one reports
+    // back (Claude Code then wakes it with the result).
     const beat = st.pulse;
     let background: Activity | undefined;
     if (st.background.size > 0) {
-      // They end with their session, and the plugin's count (written after the turn ended) is
-      // exact: those it no longer counts were stopped.
+      // They end with their session, a monitor at its deadline, and the plugin's count of agents
+      // (written after the turn ended) is exact: those it no longer counts were stopped.
       const endedAt = Math.max(live?.event === 'SessionEnd' ? (live.at ?? 0) : 0, beat?.phase === 'ended' ? beat.at : 0);
       const counted = beat && typeof beat.background === 'number' && beat.at >= (st.turnEndedAt ?? 0) - 5_000 ? beat : undefined;
       for (const [id, b] of st.background) {
-        if (b.startedAt <= endedAt || (counted?.background === 0 && b.kind === 'agent' && b.startedAt <= counted.at)) st.background.delete(id);
+        if (b.startedAt <= endedAt || (counted?.background === 0 && b.kind === 'agent' && b.startedAt <= counted.at) || (b.until !== undefined && now > b.until)) {
+          st.background.delete(id);
+        }
       }
-      // Transcripts silent for as long as a stuck session's: they ended unseen (closed, stopped).
+      // Transcripts and output silent for as long as a stuck session's: they ended unseen (closed, stopped).
       let lastWrite = st.updatedAt;
       for (const sub of st.subagents.values()) lastWrite = Math.max(lastWrite, sub.tail.modifiedAt);
+      for (const b of st.background.values()) lastWrite = Math.max(lastWrite, b.outputAt ?? 0);
       const tasks = [...st.background.values()];
       if (tasks.length > 0 && !st.turnOpen && (status === 'idle' || status === 'done') && now - lastWrite < ctx.staleAfterMs) {
         status = 'working';
         detail = undefined;
         background = {
-          kind: 'subagent',
+          kind: tasks.every((t) => t.kind === 'command') ? 'command' : tasks.some((t) => t.kind === 'agent' || t.kind === 'workflow') ? 'subagent' : 'tool',
           label: backgroundLabel(tasks),
           detail: truncate(tasks.map((t) => t.label).filter(Boolean).join(', '), 90) || undefined,
           startedAt: st.turnEndedAt ?? now,
         };
         lastSignal = Math.max(lastSignal, lastWrite);
       }
+    }
+
+    // A goal keeps the session going: when the model stops, a check decides whether it is met,
+    // and while it is not, the model goes on. No check, or no going on, for a while: the goal
+    // paused (an error, a limit, a hook), and Claude Code waits for the person.
+    let goalWork: Activity | undefined;
+    const goal = st.goal;
+    if (goal?.state === 'active' && !background && !st.turnOpen && st.phase !== 'interrupted' && !st.limitStop && (status === 'idle' || status === 'done')) {
+      const endedAt = st.turnEndedAt ?? 0;
+      const spoke = goal.at >= endedAt;
+      const since = spoke ? goal.at : endedAt;
+      if (now - since < (spoke ? WAKE_GRACE_MS : GOAL_CHECK_MS)) {
+        status = 'working';
+        detail = undefined;
+        goalWork = spoke
+          ? { kind: 'thinking', label: 'Working toward the goal', startedAt: since }
+          : { kind: 'other', label: 'Checking the goal', detail: truncate(goal.condition, 90), startedAt: since };
+        lastSignal = Math.max(lastSignal, since);
+      } else detail ??= 'Goal paused';
     }
 
     // The plugin's heartbeat is exact: it reports the model's stream and tools as they happen.
@@ -994,6 +1315,7 @@ export class ClaudeCodeAdapter implements Adapter {
       PULSE_ENDED.has(beat.phase) &&
       status === 'working' &&
       !background &&
+      !goalWork &&
       beat.at >= (st.lastModelAt ?? 0) - 2_000 &&
       now - beat.at > PULSE_FRESH_MS
     ) {
@@ -1024,7 +1346,7 @@ export class ClaudeCodeAdapter implements Adapter {
     const ownTitle = st.customTitle || st.aiTitle || st.summary;
     const title = ownTitle || st.firstPrompt || 'Untitled session';
 
-    let activity = status === 'working' ? (background ?? st.activity) : undefined;
+    let activity = status === 'working' ? (background ?? goalWork ?? st.activity) : undefined;
     const loop = status === 'working' || status === 'stale' ? st.loops.current(now) : undefined;
     if (status === 'working' && st.phase === 'tool' && st.open.size > 0) activity = [...st.open.values()].pop();
 
@@ -1053,6 +1375,8 @@ export class ClaudeCodeAdapter implements Adapter {
       daily: st.daily,
       context: st.context !== undefined ? { used: st.context, window } : undefined,
       activeSubagents: activeSubagents || undefined,
+      subagents: this.subagentsOf(st),
+      goal: goal ? { condition: goal.condition, state: goal.state, reason: goal.reason, checks: goal.checks || undefined, setAt: goal.setAt, at: goal.at } : undefined,
       turns: st.turns,
       turn: st.turnStartedAt !== undefined ? { steps: st.turnSteps, startedAt: st.turnStartedAt } : undefined,
       current: status === 'working' || status === 'waiting' || status === 'stale' ? st.timer.current(tasks) : undefined,
