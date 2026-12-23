@@ -57,6 +57,8 @@ export interface ViewState {
   scheduled?: Record<string, number>;
   /** Sessions hidden with their ×: session key → its last activity then. One that changes since shows again. */
   dismissed?: Record<string, number>;
+  /** Agents whose plan tool is not turned on here (`planToolsOff`). */
+  planToolsOff: string[];
   /** Show the phone card (after setup, or when asked). */
   phoneCard: boolean;
 }
@@ -68,6 +70,7 @@ export type FromWebview =
   | { type: 'resume'; key: string }
   | { type: 'continue'; key: string }
   | { type: 'cancelContinue'; key: string }
+  | { type: 'planTool'; agent: string }
   | { type: 'goto'; key: string }
   | { type: 'dismiss'; keys: string[] }
   | { type: 'undismiss'; keys: string[] }
@@ -77,6 +80,7 @@ export type FromWebview =
   | { type: 'hidePhoneCard' }
   | { type: 'showPhoneCard' }
   | { type: 'phoneEvents'; events: string[]; doneAfterSec: number }
+  | { type: 'setBudget'; path: string }
   | { type: 'command'; command: WebviewCommand };
 
 /** The commands the panel's buttons run. */

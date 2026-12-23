@@ -1,7 +1,7 @@
 {
   "name": "@kvali/cli",
-  "version": "0.7.11",
-  "description": "Terminal dashboard for AI coding agents: live task progress, time left, tokens and cost for Claude Code, Codex, Gemini CLI, Antigravity, Copilot, Cline, Roo Code, Kilo Code, OpenCode and more.",
+  "version": "0.8.0",
+  "description": "Terminal dashboard for AI coding agents: live task progress, time left, tokens and cost for Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, Cline, Roo Code, Kilo Code, OpenCode, Qwen Code, Aider and more.",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -28,6 +28,9 @@
     "roo-code",
     "kilo-code",
     "opencode",
+    "cursor",
+    "qwen-code",
+    "aider",
     "ai-agents",
     "progress",
     "tokens",

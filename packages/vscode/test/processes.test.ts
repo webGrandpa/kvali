@@ -38,6 +38,13 @@ test('agent processes are recognized by their command lines', () => {
   assert.ok(AGENT_PROCESS.opencode!.test('/Users/me/.opencode/bin/opencode'));
   assert.ok(AGENT_PROCESS['gemini-cli']!.test('node /usr/local/bin/gemini'));
   assert.ok(!AGENT_PROCESS['gemini-cli']!.test('node /work/gemini-notes/index.js'));
+  assert.ok(AGENT_PROCESS.cursor!.test('/Users/me/.local/share/cursor-agent/versions/2026.11.20/node --use-system-ca /Users/me/.local/share/cursor-agent/versions/2026.11.20/index.js'));
+  assert.ok(AGENT_PROCESS.cursor!.test('/Users/me/.grok/bin/grok --resume'));
+  assert.ok(!AGENT_PROCESS.cursor!.test('vim grokking.md'));
+  assert.ok(AGENT_PROCESS['qwen-code']!.test('node /opt/homebrew/lib/node_modules/@qwen-code/qwen-code/cli.js'));
+  assert.ok(AGENT_PROCESS['qwen-code']!.test('node /usr/local/bin/qwen --yolo'));
+  assert.ok(AGENT_PROCESS.aider!.test('/Users/me/.local/share/uv/tools/aider-chat/bin/python /Users/me/.local/bin/aider --model sonnet'));
+  assert.ok(!AGENT_PROCESS.aider!.test('tail -f .aider.chat.history.md'));
 });
 
 test('this computer: the process table includes this process', async () => {

@@ -1,6 +1,7 @@
 /**
  * GitHub Copilot adapter: the Copilot CLI (`copilot`), and VS Code's Copilot chats that run on
- * the same agent runtime (VS Code's default for new chats on the desktop).
+ * the same agent runtime (VS Code's default for new chats on the desktop). VS Code's "Local"
+ * chats, which run in the editor itself, are read by vscode-chat.ts and shown with them.
  *
  * Each session is a folder `<root>/session-state/<id>/`, where `<root>` is `COPILOT_HOME` or
  * `~/.copilot` on every OS:
@@ -26,8 +27,9 @@ import { findGitRoot, listDir, readTextSafe, statSafe } from '../util/fs.ts';
 import { LoopWatch, loopKey } from '../util/loop-watch.ts';
 import { ReadOnlyDb } from '../util/sqlite.ts';
 import { TaskTimer } from '../util/task-timer.ts';
-import { basename, firstLine, summarizeCommand, truncate } from '../util/text.ts';
+import { basename, firstLine, inFolder, summarizeCommand, truncate } from '../util/text.ts';
 import { addTaskDone, addWork, dayKey, parseTime } from '../util/time.ts';
+import { VsCodeChats, type VsCodeChatOptions } from './vscode-chat.ts';
 
 interface OpenTool {
   name: string;
@@ -88,9 +90,9 @@ export interface CopilotState {
 
 const SHELLS = new Set(['bash', 'powershell', 'local_shell']);
 
-function toolActivity(name: string, args: Record<string, any>, title: string | undefined, at: number): Activity {
+function toolActivity(name: string, args: Record<string, any>, title: string | undefined, at: number, cwd: string | undefined): Activity {
   if (SHELLS.has(name)) return { kind: 'command', label: 'Shell', detail: summarizeCommand(args.command), startedAt: at };
-  const file = typeof args.path === 'string' ? args.path : typeof args.file_path === 'string' ? args.file_path : undefined;
+  const file = inFolder(typeof args.path === 'string' ? args.path : args.file_path, cwd);
   const d = (s?: string) => (s ? truncate(s, 80) : undefined);
   switch (name) {
     case 'view':
@@ -273,7 +275,7 @@ export function applyCopilotEvent(st: CopilotState, rec: unknown, price: (model:
       const id = String(d.toolCallId ?? '');
       const name = String(d.toolName ?? 'tool');
       const args = d.arguments && typeof d.arguments === 'object' ? d.arguments : {};
-      const act = toolActivity(name, args, typeof d.toolTitle === 'string' ? d.toolTitle : undefined, at);
+      const act = toolActivity(name, args, typeof d.toolTitle === 'string' ? d.toolTitle : undefined, at, st.cwd);
       st.open.set(id, { name, act });
       if (st.turn) st.turn.steps += 1;
       st.timer.step();
@@ -417,13 +419,25 @@ function pidAlive(pid: number): boolean {
 export class CopilotAdapter extends JsonlSessionAdapter<CopilotState> {
   readonly id = 'copilot';
   readonly label = 'Copilot';
+  /** VS Code's own ("Local") chats. */
+  private readonly chats: VsCodeChats;
+
+  constructor(options: VsCodeChatOptions = {}) {
+    super();
+    this.chats = new VsCodeChats(options);
+  }
+
+  override async poll(ctx: AdapterContext): Promise<AgentSession[]> {
+    const [cli, chats] = [await super.poll(ctx), await this.chats.poll(ctx)];
+    return [...cli, ...chats];
+  }
 
   private root(ctx: AdapterContext): string {
     return ctx.env.COPILOT_HOME || path.join(ctx.home, '.copilot');
   }
 
-  searchPaths(ctx: AdapterContext): string[] {
-    return [path.join(this.root(ctx), 'session-state')];
+  async searchPaths(ctx: AdapterContext): Promise<string[]> {
+    return [path.join(this.root(ctx), 'session-state'), ...(await this.chats.searchPaths(ctx))];
   }
 
   protected async discover(ctx: AdapterContext): Promise<Candidate[]> {

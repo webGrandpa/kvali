@@ -1,6 +1,6 @@
 /**
  * Read-only SQLite for the agents that keep their sessions in a database (OpenCode, Kilo Code,
- * Copilot's per-session todo lists), through the runtime's built-in `node:sqlite`.
+ * Cursor, Copilot's per-session todo lists), through the runtime's built-in `node:sqlite`.
  *
  * It is there in Node 22.13 and later and in the editors that run on it (VS Code 1.10x and
  * the editors built on it). Elsewhere `openReadOnly` returns `undefined`, and the adapters that
@@ -54,13 +54,14 @@ export class ReadOnlyDb {
     this.db = db;
   }
 
-  static open(file: string): ReadOnlyDb | undefined {
+  /** `busyMs`: how long a read may wait for a writer that holds the whole file (not with a write-ahead log). */
+  static open(file: string, busyMs = 1_000): ReadOnlyDb | undefined {
     const mod = sqliteModule();
     if (!mod) return undefined;
     try {
       const db = new mod.DatabaseSync(file, { readOnly: true });
       try {
-        db.exec('PRAGMA busy_timeout = 1000');
+        db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.round(busyMs))}`);
       } catch {
         /* older SQLite builds: the default is fine */
       }

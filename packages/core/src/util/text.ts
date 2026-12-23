@@ -70,6 +70,12 @@ export function summarizeCommand(cmd: unknown, max = 80): string | undefined {
   return truncate(text.replace(/\s+/g, ' ').trim(), max);
 }
 
+/** A file as a card names it: relative to the session's folder when it lies in it. */
+export function inFolder(file: unknown, folder: string | undefined): string | undefined {
+  if (typeof file !== 'string' || !file) return undefined;
+  return folder && file.startsWith(folder) && /^[\\/]./.test(file.slice(folder.length)) ? file.slice(folder.length + 1) : file;
+}
+
 export function basename(p: string): string {
   const parts = p.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? p;

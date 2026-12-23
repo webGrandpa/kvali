@@ -9,9 +9,17 @@ import {
   Pricing,
   agentsWorking,
   fmtClock,
+  fmtTokenLimit,
+  fmtTokens,
+  groupByProject,
+  isReadableSource,
   limitStopText,
   addProgressProtocol,
+  applyExtras,
   applySetup,
+  budgetChoices,
+  budgetFor,
+  budgetUse,
   claudeHookReply,
   claudeHooksStatus,
   claudePluginEnabled,
@@ -20,17 +28,23 @@ import {
   defaultLiveDir,
   detectAgents,
   detectedLabels,
+  extrasQuestion,
   installClaudeHooks,
   newPhoneConfig,
   newTopic,
+  parseTokenLimit,
   pathWithin,
+  planToolsOff,
   pluginRunsIn,
   projectName,
   progressOf,
   pruneLiveDir,
+  readKvaliState,
   readPhoneConfig,
   redactPaths,
   removeSetup,
+  samePath,
+  setBudget,
   setKvaliOption,
   sendPush,
   setupChanges,
@@ -42,9 +56,11 @@ import {
   discordCheck,
   channelNames,
   testPush,
+  turnOnPlanTool,
   uninstallClaudeHooks,
   weekSnapshot,
   weekStats,
+  writeKvaliState,
   writePhoneConfig,
   DEFAULT_DONE_AFTER_SEC,
   DEFAULT_NTFY_SERVER,
@@ -53,7 +69,9 @@ import {
   DONE_AFTER_CHOICES,
   PHONE_EVENTS,
   TELEGRAM_TOKEN_RE,
+  type ExtrasResult,
   type PhoneConfig,
+  type PlanToolAgent,
   type AgentSession,
   type DetectedAgents,
   type HookStatus,
@@ -74,6 +92,14 @@ import { SAFE_ID, safeFile, safeFolder } from './paths.ts';
 import { WindowRegistry } from './windows.ts';
 
 const SETUP_KEY = 'kvali.setup';
+
+/** What a card says of the plan tools that are off by default. */
+const PLAN_TOOLS: Record<PlanToolAgent, { name: string; file: string; setting: string; experimental?: boolean }> = {
+  codex: { name: "Codex's plan tool", file: '~/.codex/config.toml', setting: 'tools.update_plan' },
+  'qwen-code': { name: "Qwen Code's to-do tool", file: '~/.qwen/settings.json', setting: 'tools.todoWrite.enabled' },
+  'gemini-cli': { name: "Gemini CLI's task tracker", file: '~/.gemini/settings.json', setting: 'experimental.taskTracker', experimental: true },
+};
+
 /** Sessions hidden with their ×, on this computer: session key → its last activity when hidden. */
 const DISMISSED_KEY = 'kvali.dismissed';
 const REPO = 'https://github.com/webGrandpa/kvali';
@@ -96,12 +122,13 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
   let claudeHooks: HookStatus = 'not-installed';
   /** How Claude Code is connected: Kvali's plugin, Kvali's hooks (older Claude Code), or not at all. */
   let claudeMode: 'plugin' | 'hooks' | 'none' = 'none';
+  let plansOff: string[] = [];
   const setupOptions = (): SetupOptions => ({
     pluginDir: path.join(context.extensionPath, 'dist', 'claude-plugin'),
     claudeExtensionDirs: vscode.extensions.all.filter((x) => x.id.toLowerCase() === 'anthropic.claude-code').map((x) => x.extensionPath),
     autoPlan: config.autoPlan,
   });
-  let detected: DetectedAgents = { claude: false, codex: false, gemini: false, antigravity: false };
+  let detected: DetectedAgents = { claude: false, codex: false, gemini: false, geminiCli: false, antigravity: false, qwen: false };
   const setupState = (): SetupState => (context.globalState.get<string>(SETUP_KEY) as SetupState | undefined) ?? 'unset';
 
   const roots = (): string[] =>
@@ -130,6 +157,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
   });
   const jumpDeps: JumpDeps = { windows, roots, log: (m) => log.info(m) };
 
+  let extrasTimer: ReturnType<typeof setTimeout> | undefined;
   const hub = new HookHub({
     port: config.port,
     liveDir,
@@ -146,7 +174,11 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
     },
     onRoleChange: (isHub) => {
       log.info(isHub ? `Listening for agent hooks on 127.0.0.1:${config.port}` : 'Another window receives agent hooks');
-      if (isHub) void pruneLiveDir(liveDir);
+      if (isHub) {
+        void pruneLiveDir(liveDir);
+        // A moment later: at the start the agents are looked for first.
+        extrasTimer ??= setTimeout(() => void offerExtras(), 5_000);
+      }
       pushState();
     },
   });
@@ -199,8 +231,9 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
   const keepAwake = () => void awake.update(agentsWorking(engine.snapshot.sessions, Date.now()), config.keepAwake);
   const notifier = new Notifier({
     config: () => config,
-    // Notify for sessions in this workspace; the hook hub also covers sessions no open window claims.
-    owns: (s) => inWorkspace(s) || (hub.isHub && !windows.claimedElsewhere(s.projectPath)),
+    // Notify for this workspace's projects; the hook hub also covers those no open window claims.
+    owns: (folder) => roots().some((r) => pathWithin(folder, r)) || (hub.isHub && !windows.claimedElsewhere(folder)),
+    changeBudget: (folder) => void askBudget(folder),
     reveal: () => void vscode.commands.executeCommand('kvali.show'),
     goTo: (s) => void goTo(s),
   });
@@ -224,6 +257,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       phoneCard,
       scheduled: Object.fromEntries([...scheduled].map(([k, v]) => [k, v.at])),
       dismissed: dismissedSessions(),
+      planToolsOff: plansOff,
     });
   }
 
@@ -422,6 +456,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
     const settings = claudeSettingsPath(home, process.env);
     claudeHooks = await claudeHooksStatus(settings, config.port).catch(() => 'not-installed' as const);
     claudeMode = (await claudePluginEnabled(settings)) ? 'plugin' : claudeHooks === 'installed' ? 'hooks' : 'none';
+    plansOff = await planToolsOff(home, process.env);
     pushState();
   }
 
@@ -440,7 +475,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
     detected = await detectAgents(home, process.env);
     try {
       await shareSettings();
-      const r = await applySetup(home, process.env, config.port, detected, setupOptions());
+      const r = await applySetup(home, process.env, config.port, detected, { ...setupOptions(), extras: true });
       await context.globalState.update(SETUP_KEY, 'on');
       await refreshHookStatus();
       log.info(`Setup applied: ${setupChanges(detected).join('; ')}`);
@@ -449,11 +484,62 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
         log.info(`Claude Code: using Kvali's hooks${r.claudeNote ? ` (${r.claudeNote})` : ''}`);
         if (r.claudeNote) void vscode.window.showInformationMessage(`Kvali connected Claude Code through hooks: ${r.claudeNote}. Alerts and plans work; the progress pane needs a Claude Code with plugins.`);
       }
+      sayExtras(r.extras);
       return true;
     } catch (err) {
       void vscode.window.showErrorMessage(`Kvali setup failed: ${(err as Error).message}`);
       return false;
     }
+  }
+
+  /** What went into other agents' settings, and what is left to do: Codex runs new hooks only once you trust them. */
+  function sayExtras(r: ExtrasResult | undefined): void {
+    if (!r) return;
+    if (r.changed.length) log.info(`Added to: ${r.changed.map((x) => x.file).join(', ')}`);
+    if (r.changed.some((x) => x.agent === 'codex' && x.what === 'hooks')) {
+      void vscode.window.showInformationMessage(
+        "One step left in Codex: start a new session. It asks you to review Kvali's hooks (or type /hooks): trust them, and Kvali can tell you the moment Codex waits for your approval.",
+      );
+    }
+    for (const f of r.failed) {
+      log.warn(`Nothing added to ${f.file}: ${f.reason}`);
+      void vscode.window.showWarningMessage(`Kvali left ${f.label}'s settings as they are: ${f.reason}`);
+    }
+  }
+
+  /**
+   * Kvali 0.8 began to add entries to other agents' settings: whoever turned Kvali on before is
+   * asked once, in one window (the one that receives the hooks, whenever it becomes that), and
+   * nothing changes until they say yes.
+   */
+  async function offerExtras(): Promise<void> {
+    if (setupState() !== 'on' || !hub.isHub || (await readKvaliState(home)).extras !== undefined) return;
+    detected = await detectAgents(home, process.env);
+    const question = extrasQuestion(detected);
+    if (!question) return;
+    const choice = await vscode.window.showInformationMessage(question, 'Turn on', 'Not now');
+    if (choice === 'Turn on') sayExtras(await applyExtras(home, process.env, config.port, detected, { autoPlan: config.autoPlan, asked: true }));
+    else if (choice === 'Not now') await writeKvaliState(home, { extras: false });
+  }
+
+  /** "Turn it on" on the card of a session whose agent keeps no plan because its plan tool is off. */
+  async function turnOnPlans(agent: string): Promise<void> {
+    const tool = PLAN_TOOLS[agent as PlanToolAgent];
+    if (!tool) return;
+    if (tool.experimental) {
+      const detail = `Gemini 3 models can only keep a plan with this feature, which Gemini CLI still calls experimental. Kvali turns it on in ${tool.file} (${tool.setting}); "Kvali: Turn Off" undoes it.`;
+      if (!(await vscode.window.showInformationMessage(`Turn on ${tool.name}?`, { modal: true, detail }, 'Turn on'))) return;
+    }
+    try {
+      const added = await turnOnPlanTool(agent as PlanToolAgent, home, process.env);
+      if (added) log.info(`Added to: ${tool.file} (${tool.setting})`);
+      void vscode.window.showInformationMessage(
+        added ? `Kvali turned on ${tool.name} in ${tool.file}: new sessions keep a plan. "Kvali: Turn Off" undoes it.` : `You set ${tool.setting} yourself in ${tool.file}: Kvali leaves it as it is.`,
+      );
+    } catch (err) {
+      void vscode.window.showWarningMessage(`Kvali could not turn on ${tool.name}: ${(err as Error).message}`);
+    }
+    await refreshHookStatus();
   }
 
   /** Keeps an accepted setup current after updates (new hook layout, port change, newly installed agents). */
@@ -469,6 +555,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       const before = claudeMode;
       const r = await applySetup(home, process.env, config.port, detected, setupOptions());
       if (r.claude === 'hooks' && r.claudeNote) log.info(`Claude Code: using Kvali's hooks (${r.claudeNote})`);
+      if (r.extras?.changed.length) sayExtras({ ...r.extras, failed: [] });
       await refreshHookStatus();
       if (before === 'hooks' && claudeMode === 'plugin') {
         log.info("Claude Code: moved from Kvali's hooks to Kvali's plugin");
@@ -498,6 +585,69 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
     }
   }
 
+  /** "Set limit" on a project in the panel, or "Kvali: Set Daily Token Limit": how many tokens a day this project may use before Kvali says so. */
+  async function askBudget(folder: string): Promise<void> {
+    const now = Date.now();
+    const used = budgetUse({ [folder]: 1 }, engine.snapshot.sessions, now)[0]?.used ?? 0;
+    const own = engine.snapshot.budgets?.find((b) => samePath(b.path, folder));
+    type Item = vscode.QuickPickItem & { tokens?: number; other?: boolean };
+    const items: Item[] = budgetChoices(used).map((tokens) => ({ label: `${fmtTokenLimit(tokens)} tokens a day`, description: tokens === own?.limit ? 'now' : undefined, tokens }));
+    items.push({ label: 'Another number…', other: true });
+    if (own) items.push({ label: 'No limit', description: `now ${fmtTokenLimit(own.limit)}` });
+    const pick = await vscode.window.showQuickPick(items, {
+      title: `Daily token limit · ${projectName(folder)}`,
+      placeHolder: `${fmtTokens(used)} used today. Kvali tells you at 80% and at 100%; it never stops an agent.`,
+    });
+    if (!pick) return;
+    let tokens = pick.tokens;
+    if (pick.other) {
+      const text = await vscode.window.showInputBox({
+        title: `Daily token limit · ${projectName(folder)}`,
+        prompt: 'Tokens a day, counted as in the panel (cached input included).',
+        placeHolder: '2M, 750k, 12,000,000',
+        value: own ? fmtTokenLimit(own.limit) : undefined,
+        validateInput: (v) => (parseTokenLimit(v) === undefined ? 'A number of tokens, e.g. 2M or 750k' : undefined),
+      });
+      tokens = text === undefined ? undefined : parseTokenLimit(text);
+      if (tokens === undefined) return;
+    }
+    try {
+      await setBudget(home, folder, tokens);
+    } catch (err) {
+      void vscode.window.showErrorMessage(`Kvali could not save the limit: ${(err as Error).message}`);
+      return;
+    }
+    await engine.tick();
+    void vscode.window.setStatusBarMessage(tokens === undefined ? `Kvali: no daily limit for ${projectName(folder)}` : `Kvali: ${projectName(folder)} may use ${fmtTokenLimit(tokens)} tokens a day`, 4_000);
+  }
+
+  /** The projects a limit can be set for: the open folders, then those with a session or a limit. */
+  function budgetFolders(): string[] {
+    const snap = engine.snapshot;
+    const all = [...roots(), ...groupByProject(snap.sessions, roots(), Date.now()).map((g) => g.path), ...(snap.budgets ?? []).map((b) => b.path)];
+    return all.filter((p): p is string => !!p).filter((p, i, list) => list.findIndex((q) => samePath(p, q)) === i);
+  }
+
+  /** "Kvali: Set Daily Token Limit…": for which project, when there is a choice. */
+  async function pickBudget(): Promise<void> {
+    const folders = budgetFolders();
+    if (!folders.length) {
+      void vscode.window.showInformationMessage('Kvali: open a folder, or start an agent in one, to set its daily token limit.');
+      return;
+    }
+    if (folders.length === 1) return askBudget(folders[0]!);
+    const now = Date.now();
+    const pick = await vscode.window.showQuickPick(
+      folders.map((folder) => {
+        const own = budgetFor(folder, engine.snapshot.budgets);
+        const used = budgetUse({ [folder]: 1 }, engine.snapshot.sessions, now)[0]?.used ?? 0;
+        return { label: projectName(folder), description: `${fmtTokens(used)} tokens today${own && samePath(own.path, folder) ? ` · limit ${fmtTokenLimit(own.limit)}` : ''}`, detail: folder, folder };
+      }),
+      { title: 'Daily token limit', placeHolder: 'For which project?', matchOnDetail: true },
+    );
+    if (pick) await askBudget(pick.folder);
+  }
+
   function findSession(key: string): AgentSession | undefined {
     return engine.snapshot.sessions.find((s) => s.key === key);
   }
@@ -507,10 +657,11 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
     const result = await goToAgent(s, jumpDeps);
     log.info(`Go to agent: ${s.agent} ${s.id} → ${result}`);
     if (result !== 'none') return;
-    const transcript = s.sources[0] && !/\.db$/i.test(s.sources[0]) ? 'Open transcript' : undefined;
+    const transcript = isReadableSource(s.sources[0]) ? 'Open transcript' : undefined;
     const resumable = canResume(s) ? 'Resume here' : undefined;
     const openProject = s.projectPath && !roots().some((r) => pathWithin(s.projectPath, r)) ? 'Open project' : undefined;
-    const where = s.host === 'app' ? 'It runs in another app.' : 'It may run in another terminal app or window.';
+    const where =
+      s.host === 'app' ? 'It runs in another app.' : s.host !== 'editor' ? 'It may run in another terminal app or window.' : s.agent === 'cursor' ? 'It runs in Cursor.' : 'It runs in another editor window.';
     const choice = await vscode.window.showInformationMessage(
       `Kvali could not find where this ${s.agentLabel} session runs. ${where}`,
       ...[resumable, openProject, transcript].filter((x): x is string => !!x),
@@ -550,7 +701,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       description: inPanel ? "in Claude Code's panel, where you can pick another model" : 'if the limit has reset already',
       run: () => resume(s, { prompt: CONTINUE_PROMPT }),
     });
-    const pick = await vscode.window.showQuickPick(items, { title: `${s.title} · ${limitStopText(stop, now)}`, placeHolder: 'When should Claude continue?' });
+    const pick = await vscode.window.showQuickPick(items, { title: `${s.title} · ${limitStopText(stop, now)}`, placeHolder: `When should ${s.agent === 'claude-code' ? 'Claude' : s.agentLabel} continue?` });
     if (pick) await pick.run();
   }
 
@@ -745,6 +896,9 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
         if (s) await continueSession(s);
         return;
       }
+      case 'planTool':
+        await turnOnPlans(m.agent);
+        return;
       case 'cancelContinue':
         cancelScheduled(m.key);
         return;
@@ -768,6 +922,10 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
           await vscode.env.clipboard.writeText(m.text);
           void vscode.window.setStatusBarMessage('Kvali: copied', 2_000);
         }
+        return;
+      case 'setBudget':
+        // A message is data: only a project the panel shows.
+        if (typeof m.path === 'string' && budgetFolders().some((p) => samePath(p, m.path))) await askBudget(m.path);
         return;
       case 'hidePhoneCard':
         phoneCard = false;
@@ -794,7 +952,6 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
   }
 
   context.subscriptions.push(
-    log,
     statusBar,
     vscode.window.registerWebviewViewProvider(AgentsView.viewId, view, { webviewOptions: { retainContextWhenHidden: false } }),
 
@@ -819,6 +976,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       void vscode.window.showInformationMessage('Phone notifications are off (ntfy, Telegram and Discord). You can remove the Kvali topic from the ntfy app too.');
     }),
     vscode.commands.registerCommand('kvali.shareWeek', () => shareWeek()),
+    vscode.commands.registerCommand('kvali.setBudget', () => pickBudget()),
     vscode.commands.registerCommand('kvali.goToAgent', () => pickAndGoTo()),
     vscode.commands.registerCommand('kvali.telegramSetup', () => telegramSetup()),
     vscode.commands.registerCommand('kvali.discordSetup', () => discordSetup()),
@@ -829,7 +987,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       detected = await detectAgents(home, process.env);
       const changes = setupChanges(detected);
       if (!changes.length) {
-        void vscode.window.showWarningMessage('Kvali found no agent it can set up here (Claude Code, Codex, Gemini CLI or Antigravity). Copilot, Cline, Roo Code, Kilo Code and OpenCode need no setup.');
+        void vscode.window.showWarningMessage('Kvali found no agent it can set up here (Claude Code, Codex, Gemini CLI, Antigravity or Qwen Code). Every other agent Kvali reads (Cursor, Copilot, Cline, Roo Code, Kilo Code, OpenCode, Aider) needs no setup.');
         return;
       }
       const ok = await vscode.window.showInformationMessage(
@@ -847,7 +1005,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       await removeSetup(home, process.env, { claudeExtensionDirs: setupOptions().claudeExtensionDirs });
       await context.globalState.update(SETUP_KEY, 'off');
       await refreshHookStatus();
-      void vscode.window.showInformationMessage('Kvali removed its hooks and planning rules. Tracking from agent files keeps working.');
+      void vscode.window.showInformationMessage('Kvali removed its hooks and planning rules, and turned off the plan tools it had turned on. Tracking from agent files keeps working.');
     }),
 
     vscode.commands.registerCommand('kvali.installClaudeHooks', async () => {
@@ -915,7 +1073,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
       if (!e.affectsConfiguration('kvali')) return;
       const before = config;
       config = readConfig();
-      // Automatic plans also switch Claude Code's task-list tools, which setup manages.
+      // Automatic plans also switch the plan tools of Claude Code, Codex and Qwen Code, which setup manages.
       if (before.autoPlan !== config.autoPlan) void shareSettings().then(() => repairSetup());
       engine.configure({
         activeWindowMs: config.activeWindowHours * 3_600_000,
@@ -940,6 +1098,7 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
     { dispose: () => engine.dispose() },
     { dispose: () => awake.dispose() },
     { dispose: () => { for (const x of scheduled.values()) clearTimeout(x.timer); } },
+    { dispose: () => clearTimeout(extrasTimer) },
     { dispose: () => hub.dispose() },
     { dispose: () => windows.dispose() },
     { dispose: () => notifier.dispose() },
@@ -953,7 +1112,8 @@ export function activate(context: vscode.ExtensionContext): KvaliApi {
     // A computer that slept holds timers back: catch up with any continue that is due.
     for (const [key, x] of scheduled) if (Date.now() >= x.at + 5_000) void fireScheduled(key);
   }, 30_000);
-  context.subscriptions.push({ dispose: () => clearInterval(clock) });
+  // The log goes last: what is disposed before it may still write a line.
+  context.subscriptions.push({ dispose: () => clearInterval(clock) }, log);
 
   windows.start();
   // Another window asks this one to take the person to a session it has open.

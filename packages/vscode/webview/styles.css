@@ -202,6 +202,15 @@ button {
 .agent-opencode {
   --agent: #c3cad8;
 }
+.agent-cursor {
+  --agent: #e58ab8;
+}
+.agent-qwen-code {
+  --agent: #8e97f5;
+}
+.agent-aider {
+  --agent: #a9cf5c;
+}
 body.vscode-light .agent-copilot,
 body.vscode-high-contrast-light .agent-copilot {
   --agent: #5b7493;
@@ -221,6 +230,18 @@ body.vscode-high-contrast-light .agent-kilo-code {
 body.vscode-light .agent-opencode,
 body.vscode-high-contrast-light .agent-opencode {
   --agent: #6b7385;
+}
+body.vscode-light .agent-cursor,
+body.vscode-high-contrast-light .agent-cursor {
+  --agent: #b83f80;
+}
+body.vscode-light .agent-qwen-code,
+body.vscode-high-contrast-light .agent-qwen-code {
+  --agent: #5a5fd0;
+}
+body.vscode-light .agent-aider,
+body.vscode-high-contrast-light .agent-aider {
+  --agent: #5f8a12;
 }
 .agent-progress-file {
   --agent: var(--muted);
@@ -261,8 +282,9 @@ body.vscode-high-contrast-light .agent-opencode {
 }
 .group-line {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
   min-width: 0;
 }
 .group-head .name {
@@ -293,7 +315,7 @@ body.vscode-high-contrast-light .agent-opencode {
   background: var(--vscode-badge-background);
   color: var(--vscode-badge-foreground);
 }
-.badge.live {
+.badge.busy {
   background: color-mix(in srgb, var(--c-work) 22%, transparent);
   color: var(--vscode-foreground);
 }
@@ -303,8 +325,36 @@ body.vscode-high-contrast-light .agent-opencode {
 }
 .group-tools {
   display: flex;
-  justify-content: flex-end;
+  gap: 8px;
   margin: -2px 0 2px;
+  padding-left: 20px;
+}
+.budget {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 1px 0 4px;
+  padding-left: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.budget > .small {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.budget .meter {
+  flex: none;
+  width: 56px;
+}
+@media (max-width: 290px) {
+  .budget .meter {
+    display: none;
+  }
+}
+.budget.near > .small {
+  color: var(--c-wait);
+}
+.budget.over > .small {
+  color: var(--c-err);
 }
 .hidden-line {
   margin: 4px 2px 10px;
@@ -312,10 +362,12 @@ body.vscode-high-contrast-light .agent-opencode {
 .find-line {
   margin: 6px 2px 2px;
 }
-.find-line .link {
+.find-line .link,
+.link.quiet {
   color: var(--muted);
 }
-.find-line .link:hover {
+.find-line .link:hover,
+.link.quiet:hover {
   color: var(--vscode-textLink-foreground);
 }
 .unseen {
@@ -582,6 +634,11 @@ time {
   gap: 6px;
   margin: -3px 0 6px;
   font-size: 0.92em;
+}
+
+.noplan .link {
+  flex: none;
+  white-space: nowrap;
 }
 .count {
   white-space: nowrap;
@@ -898,8 +955,23 @@ time {
   height: auto;
 }
 .phone .topic {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 2px 8px;
   text-align: center;
   word-break: break-all;
+}
+.phone .topic .muted {
+  flex-basis: 100%;
+}
+/* Big enough to read off the screen and type on a phone. */
+.phone .topic-name {
+  font-size: 1.25em;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  user-select: all;
 }
 .phone code {
   font-family: var(--vscode-editor-font-family, monospace);

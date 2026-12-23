@@ -162,7 +162,7 @@ test('phone settings from 0.6 with the default choices get limit alerts too', ()
   const v2 = normalizePhoneConfig({ v: 2, topic: 'kvali-abc', events: ['needs-you', 'done', 'error', 'stuck', 'steps'] });
   assert.ok(v2?.events.includes('limits'));
   const chosen = normalizePhoneConfig({ v: 2, topic: 'kvali-abc', events: ['needs-you', 'done'] });
-  assert.deepEqual(chosen?.events, ['needs-you', 'done'], 'a choice of one\'s own stays');
+  assert.deepEqual(chosen?.events, ['needs-you', 'done', 'budget'], 'a choice of one\'s own stays; daily limits, which it never saw, are added');
   const v3 = normalizePhoneConfig({ v: 3, topic: 'kvali-abc', events: ['needs-you', 'done', 'error', 'stuck', 'steps'] });
   assert.ok(!v3?.events.includes('limits'), 'turned off after 0.7: stays off');
 });

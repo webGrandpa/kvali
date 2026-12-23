@@ -16,6 +16,10 @@ export const AGENT_PROCESS: Partial<Record<AgentId, RegExp>> = {
   opencode: /(^|[\\/\s])opencode(\.exe)?(\s|$)|opencode-ai/i,
   'kilo-code': /(^|[\\/\s])kilo(\.exe)?(\s|$)|@kilocode[\\/]cli/i,
   cline: /(^|[\\/\s])cline(\.exe)?(\s|$)|@cline[\\/]cli/i,
+  // Cursor's terminal agent, and what it became: Grok Build's.
+  cursor: /cursor-agent|(^|[\\/\s])grok(\.exe)?(\s|$)/i,
+  'qwen-code': /(^|[\\/\s])qwen(\.exe)?(\s|$)|@qwen-code[\\/]qwen-code/i,
+  aider: /(^|[\\/\s])aider(\.exe)?(\s|$)/i,
 };
 
 export interface Proc {

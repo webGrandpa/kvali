@@ -1,7 +1,7 @@
 {
   "name": "kvali-monorepo",
   "private": true,
-  "description": "One progress bar for every AI coding agent — live task progress, time left, tokens and cost for Claude Code, Codex, Gemini CLI, Antigravity, Copilot, Cline, Roo Code, Kilo Code, OpenCode and more.",
+  "description": "One progress bar for every AI coding agent — live task progress, time left, tokens and cost for Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, Cline, Roo Code, Kilo Code, OpenCode, Qwen Code, Aider and more.",
   "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@10.28.0",

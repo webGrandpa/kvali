@@ -15,6 +15,7 @@ import { addGlobalPlanRule, addProgressProtocol, PLAN_RULE_MARKER, PROGRESS_PROT
 import { parseChecklist } from '../src/util/checklist.ts';
 import { JsonlTail } from '../src/util/jsonl.ts';
 import { TaskTimer } from '../src/util/task-timer.ts';
+import { inFolder } from '../src/util/text.ts';
 import { mergeProgressFiles } from '../src/engine.ts';
 import { Clock, engineFor, only, tmpHome, writeText } from './helpers.ts';
 
@@ -93,11 +94,23 @@ test('Pricing applies cache tiers, long-prompt tiers, fast mode and custom globs
   assert.equal(pricing.cost('claude-fable-5-2', u), 8, 'Fable 5.2: $8 per million input tokens');
   assert.equal(pricing.cost('claude-fable-5-2', { ...u, input: 0, cacheRead: 1_000_000 }), 0.2, 'and $0.20 per million cached');
   assert.equal(pricing.cost('claude-opus-5-5', { ...u, speed: 'fast' }), 8);
+  assert.equal(pricing.cost('claude-fable-5-2', { ...u, speed: 'fast' }), 16);
+  assert.equal(pricing.cost('claude-opus-5-6[1m]', { ...u, output: 1_000_000, cacheRead: 1_000_000 }), 24.2);
+  assert.equal(pricing.cost('claude-sonnet-5-6', { ...u, output: 1_000_000, cacheRead: 1_000_000 }), 12.1);
   assert.equal(pricing.cost('claude-haiku-5-5', { ...u, input: 50_000 }), 0.005);
   assert.equal(pricing.cost('claude-haiku-5-5', { ...u, input: 200_000 }), 0.1, 'long-prompt tier above 100k');
   assert.equal(pricing.cost('claude-sonnet-4-5', { ...u, input: 0, cacheWrite5m: 1_000_000 }), 3.75);
   assert.equal(pricing.cost('gemini-3-pro', { ...u, output: 1_000_000, input: 0 }), 12);
   assert.equal(pricing.cost('unknown-model', u), undefined);
+});
+
+test('A file on a card: relative to the session\'s folder', () => {
+  assert.equal(inFolder('/work/shop/src/a.ts', '/work/shop'), 'src/a.ts');
+  assert.equal(inFolder('C:\\work\\shop\\a.ts', 'C:\\work\\shop'), 'a.ts');
+  assert.equal(inFolder('/work/shop-2/a.ts', '/work/shop'), '/work/shop-2/a.ts');
+  assert.equal(inFolder('/work/shop/', '/work/shop'), '/work/shop/');
+  assert.equal(inFolder('a.ts', undefined), 'a.ts');
+  assert.equal(inFolder(42, '/work'), undefined);
 });
 
 test('format helpers', () => {
@@ -180,7 +193,7 @@ test('addProgressProtocol updates an older Kvali section in place', async () => 
   writeText(file, `# Rules\nUse pnpm.\n\n${old}\n\n## After\nKeep this.\n`);
   assert.equal((await addProgressProtocol(root)).result, 'updated');
   const text = readFileSync(file, 'utf8');
-  assert.ok(text.startsWith('# Rules\nUse pnpm.\n\n<!-- kvali:progress-protocol v2 -->'));
+  assert.ok(text.startsWith('# Rules\nUse pnpm.\n\n<!-- kvali:progress-protocol v3 -->'));
   assert.ok(text.endsWith('<!-- /kvali:progress-protocol -->\n\n## After\nKeep this.\n'), 'text after the section is kept');
   assert.ok(!text.includes('v1 -->') && text.includes('do not create `.agents/progress.md`'));
   assert.equal((await addProgressProtocol(root)).result, 'exists');

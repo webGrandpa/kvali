@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { constants as fsc, promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { writeFileSafely } from '../util/files.ts';
+import type { PlanToolAgent } from './plan-tools.ts';
 
 export const CLAUDE_PLUGIN_ID = 'kvali@kvali';
 export const CLAUDE_MARKETPLACE = 'kvali';
@@ -232,11 +233,18 @@ export async function claudePluginEnabled(settingsFile: string): Promise<boolean
   }
 }
 
-interface KvaliState {
+export interface KvaliState {
   /** Kvali installed its Claude Code plugin (so it may remove it again). */
   claudePlugin?: boolean;
   /** Kvali turned on Claude Code's task-list tools in its settings (so it may turn them off again). */
   claudeTodoTools?: boolean;
+  /**
+   * The person's answer to what Kvali 0.8 adds to other agents' settings (hooks in Codex and Gemini
+   * CLI, the plan tools of Codex, Gemini CLI and Qwen Code); unset until asked.
+   */
+  extras?: boolean;
+  /** The agents whose plan tool Kvali turned on (so it may turn it off again). */
+  planTools?: PlanToolAgent[];
 }
 
 export async function readKvaliState(home: string): Promise<KvaliState> {

@@ -1,13 +1,15 @@
 import { execFile } from 'node:child_process';
 import * as vscode from 'vscode';
-import { fmtTokens, progressOf, projectName, sessionTokens, type AgentSession, type SessionStatus, type Snapshot } from '@kvali/core';
+import { BudgetWatch, budgetLevel, budgetText, fmtTokens, limitStopText, progressOf, projectName, sessionTokens, type AgentSession, type BudgetUse, type SessionStatus, type Snapshot } from '@kvali/core';
 import type { KvaliConfig } from './config.ts';
 
 export interface NotifierDeps {
   config(): KvaliConfig;
-  /** Whether this window should notify about `s` (avoids duplicates across windows). */
-  owns(s: AgentSession): boolean;
+  /** Whether this window should notify about a session, or a project's limit (avoids duplicates across windows). */
+  owns(folder: string | undefined): boolean;
   reveal(): void;
+  /** Lets the person change the daily token limit of the project in `folder`. */
+  changeBudget(folder: string): void;
   /** Takes the person to the session's terminal or panel. */
   goTo(s: AgentSession): void;
 }
@@ -27,6 +29,7 @@ export class Notifier {
   private readonly latest = new Map<string, AgentSession>();
   /** The loop (its start) each session was last warned about. */
   private readonly loops = new Map<string, number>();
+  private readonly budgets = new BudgetWatch();
   private readonly startedAt = Date.now();
   private readonly deps: NotifierDeps;
 
@@ -66,6 +69,18 @@ export class Notifier {
       this.loops.delete(k);
       this.cancelWaiting(k);
     }
+    for (const b of this.budgets.observe(snapshot.budgets)) this.budget(b);
+  }
+
+  /** A project came close to its daily token limit, or reached it. Whoever set one wants to know: no setting turns it off. */
+  private budget(b: BudgetUse): void {
+    if (!this.deps.owns(b.path)) return;
+    const over = budgetLevel(b) === 'over';
+    void (over ? vscode.window.showWarningMessage : vscode.window.showInformationMessage)(budgetText(b), 'Show', 'Change limit').then((choice) => {
+      if (choice === 'Change limit') this.deps.changeBudget(b.path);
+      else if (choice) this.deps.reveal();
+    });
+    if (this.deps.config().notifySystem && !vscode.window.state.focused) osNotify(over ? '⚠ Daily token limit reached' : 'Daily token limit is close', budgetText(b));
   }
 
   dispose(): void {
@@ -121,13 +136,15 @@ export class Notifier {
     const cfg = this.deps.config();
     if (kind === 'finished' && !cfg.notifyFinish) return;
     if (kind !== 'finished' && !cfg.notifyNeedsInput) return;
-    if (!this.deps.owns(s)) return;
+    if (!this.deps.owns(s.projectPath)) return;
 
     const project = projectName(s.projectPath);
     const p = progressOf(s.tasks);
     const tokens = sessionTokens(s);
     let text: string;
-    if (kind === 'finished') {
+    if (kind === 'finished' && s.limitStop) {
+      text = `${s.agentLabel} in ${project}: ${limitStopText(s.limitStop, Date.now())} — ${s.title}`;
+    } else if (kind === 'finished') {
       const bits = [p.total ? `${p.done}/${p.total} tasks` : undefined, tokens ? `${fmtTokens(tokens)} tokens` : undefined].filter(Boolean);
       text = `${s.agentLabel} finished in ${project}: ${s.title}${bits.length ? ` (${bits.join(', ')})` : ''}`;
     } else if (kind === 'waiting') {
@@ -147,7 +164,9 @@ export class Notifier {
     if (cfg.notifySystem && !vscode.window.state.focused) {
       const title =
         kind === 'finished'
-          ? `✓ ${s.agentLabel} finished`
+          ? s.limitStop
+            ? `⏸ ${s.agentLabel} stopped at the ${s.limitStop.limit}`
+            : `✓ ${s.agentLabel} finished`
           : kind === 'waiting'
             ? `⚠ ${s.agentLabel} needs you`
             : kind === 'loop'

@@ -2,7 +2,7 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { trimLeadingNewlines, trimTrailingNewlines, writeFileSafely } from './util/files.ts';
 
-export const PROGRESS_PROTOCOL_MARKER = '<!-- kvali:progress-protocol v2 -->';
+export const PROGRESS_PROTOCOL_MARKER = '<!-- kvali:progress-protocol v3 -->';
 
 /** The AGENTS.md section that asks any agent to keep its plan visible. */
 export function progressProtocolSnippet(): string {
@@ -11,7 +11,7 @@ export function progressProtocolSnippet(): string {
 
 For any task that takes more than two steps, keep your plan visible so the user can follow progress without asking:
 
-- If you have a built-in plan or todo tool (Claude Code Tasks/TodoWrite, Codex \`update_plan\`, Gemini CLI \`write_todos\`, Antigravity \`task.md\`), create the plan with it before you start, update it as you go, and do not create \`.agents/progress.md\`.
+- If you have a built-in plan or todo tool (Claude Code Tasks/TodoWrite, Codex \`update_plan\`, Gemini CLI \`write_todos\` or \`tracker_create_task\`, Antigravity \`task.md\`), create the plan with it before you start, update it as you go, and do not create \`.agents/progress.md\`.
 - Only agents without such a tool maintain \`.agents/progress.md\`, in this format:
 
   \`\`\`md
@@ -30,14 +30,14 @@ For any task that takes more than two steps, keep your plan visible so the user 
 `;
 }
 
-export const PLAN_RULE_MARKER = '<!-- kvali:plan-rule v2 -->';
+export const PLAN_RULE_MARKER = '<!-- kvali:plan-rule v3 -->';
 
 /** A short global instruction for agents that have a built-in plan tool. */
 export function planRuleSnippet(): string {
   return `${PLAN_RULE_MARKER}
 ## Keep a visible plan
 
-For any task that takes more than two steps, create a task list with your built-in plan tool before you start (Claude Code: TaskCreate/TaskUpdate or TodoWrite, whichever it has, loaded with ToolSearch when not in your tool list; Codex: update_plan; Gemini CLI: write_todos; Antigravity: task.md), keep exactly one item in progress, and mark each item done as soon as it is finished. The user follows your progress from this list.
+For any task that takes more than two steps, create a task list with your built-in plan tool before you start (Claude Code: TaskCreate/TaskUpdate or TodoWrite, whichever it has, loaded with ToolSearch when not in your tool list; Codex: update_plan; Gemini CLI: write_todos or tracker_create_task, whichever it has; Antigravity: task.md), keep exactly one item in progress, and mark each item done as soon as it is finished. The user follows your progress from this list.
 <!-- /kvali:plan-rule -->
 `;
 }

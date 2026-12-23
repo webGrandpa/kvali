@@ -2,20 +2,26 @@ import { existsSync, watch, type FSWatcher } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Adapter, AdapterContext } from './adapter.ts';
+import { AiderAdapter } from './adapters/aider.ts';
 import { AntigravityAdapter } from './adapters/antigravity.ts';
 import { ClaudeCodeAdapter } from './adapters/claude-code.ts';
 import { ClineAdapter, RooCodeAdapter } from './adapters/cline.ts';
 import { CodexAdapter } from './adapters/codex.ts';
 import { CopilotAdapter } from './adapters/copilot.ts';
+import { CursorAdapter } from './adapters/cursor.ts';
 import { GeminiCliAdapter } from './adapters/gemini-cli.ts';
 import { KiloCodeAdapter, OpenCodeAdapter } from './adapters/opencode.ts';
 import { ProgressFileAdapter } from './adapters/progress-file.ts';
+import { QwenCodeAdapter } from './adapters/qwen-code.ts';
+import { budgetUse } from './budget.ts';
+import { BudgetFile } from './config-file.ts';
 import type { AgentLimits } from './limits.ts';
 import type { AgentCheck, AgentId, AgentPlace, AgentSession, Snapshot } from './model.ts';
 import { listDir, statSafe } from './util/fs.ts';
 import { STATUS_PRIORITY } from './model.ts';
 import { pathWithin } from './format.ts';
 import { Pricing } from './pricing.ts';
+import { RunningCommands, type ProcessLister } from './util/running.ts';
 import { cleanFields, cleanText } from './util/text.ts';
 
 export interface EngineOptions {
@@ -43,6 +49,8 @@ export interface EngineOptions {
    * macOS and Windows, which watch a whole folder tree natively; elsewhere Kvali only polls.
    */
   watch?: boolean;
+  /** Lists the running processes (tests); by default the system's `ps`. */
+  processes?: ProcessLister;
   log?: (message: string) => void;
 }
 
@@ -90,11 +98,14 @@ export function createDefaultAdapters(opts: Pick<EngineOptions, 'extraAntigravit
     new CodexAdapter(),
     new GeminiCliAdapter(),
     new AntigravityAdapter(opts.extraAntigravityBrainDirs),
-    new CopilotAdapter(),
+    new CopilotAdapter({ extraStorageDirs: opts.extraEditorStorageDirs }),
+    new CursorAdapter({ extraStorageDirs: opts.extraEditorStorageDirs }),
+    new QwenCodeAdapter(),
     new ClineAdapter({ extraStorageDirs: opts.extraEditorStorageDirs }),
     new RooCodeAdapter({ extraStorageDirs: opts.extraEditorStorageDirs }),
     new OpenCodeAdapter(),
     new KiloCodeAdapter(),
+    new AiderAdapter(),
     new ProgressFileAdapter(),
   ];
 }
@@ -206,6 +217,7 @@ export async function weekSnapshot(opts: EngineOptions = {}): Promise<Snapshot> 
 export class Engine {
   private adapters: Adapter[];
   private readonly ctx: AdapterContext;
+  private readonly budgetFile: BudgetFile;
   private readonly listeners = new Set<(s: Snapshot) => void>();
   private intervalMs: number;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -235,6 +247,7 @@ export class Engine {
     this.adapters = opts.adapters ?? createDefaultAdapters(opts);
     this.disabled = new Set(opts.disabled ?? []);
     this.intervalMs = opts.intervalMs ?? 1_500;
+    this.budgetFile = new BudgetFile(home);
     this.watchFolders = opts.watch ?? (process.platform === 'darwin' || process.platform === 'win32');
     this.ctx = {
       home,
@@ -246,6 +259,7 @@ export class Engine {
       workspaceRoots: opts.workspaceRoots ?? [],
       pricing: opts.pricing ?? new Pricing(),
       liveDir: opts.liveDir ?? defaultLiveDir(home),
+      running: new RunningCommands(opts.processes),
       // Messages can quote a broken file (a parser's error does): keep its escapes out of a terminal.
       log: opts.log ? (m: string) => opts.log!(cleanText(m, 2_000)) : () => {},
     };
@@ -343,10 +357,18 @@ export class Engine {
       sortSessions(merged);
       this.logCounts(merged);
       const unseen = this.unseen(merged);
-      const signature = JSON.stringify([merged, errors, shown, unseen]);
+      const budgets = budgetUse(await this.budgetFile.read(), merged, this.ctx.now());
+      const signature = JSON.stringify([merged, errors, shown, unseen, budgets]);
       if (signature !== this.lastSignature) {
         this.lastSignature = signature;
-        this.current = { generatedAt: this.ctx.now(), sessions: merged, errors, ...(shown.length ? { limits: shown } : {}), ...(unseen.length ? { unseen } : {}) };
+        this.current = {
+          generatedAt: this.ctx.now(),
+          sessions: merged,
+          errors,
+          ...(shown.length ? { limits: shown } : {}),
+          ...(budgets.length ? { budgets } : {}),
+          ...(unseen.length ? { unseen } : {}),
+        };
         for (const l of this.listeners) {
           try {
             l(this.current);

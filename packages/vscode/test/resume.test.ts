@@ -12,6 +12,7 @@ test('Continue resumes the session and sends the message at once, in the model a
   );
   assert.equal(resumeCommand('claude-code', ID, { model: 'claude-fable-5-2[1m]' }), `claude --resume ${ID} --model "claude-fable-5-2[1m]"`);
   assert.equal(resumeCommand('codex', ID), `codex resume ${ID}`);
+  assert.equal(resumeCommand('codex', ID, { prompt: CONTINUE_PROMPT, model: 'claude-opus-5-6' }), `codex resume ${ID} "${CONTINUE_PROMPT}"`);
 });
 
 test('Nothing from a session file reaches the shell unchecked', () => {

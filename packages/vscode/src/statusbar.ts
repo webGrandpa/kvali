@@ -1,6 +1,10 @@
 import * as vscode from 'vscode';
 import {
   STATUS_LABEL,
+  budgetFor,
+  budgetLevel,
+  budgetPercent,
+  budgetText,
   currentTask,
   fmtAbout,
   fmtClock,
@@ -26,18 +30,21 @@ function short(text: string, max: number): string {
 
 /**
  * The status bar: the most relevant agent of this workspace (or any agent that needs you), and,
- * only while a plan's usage window runs low, that window.
+ * only while they run low, a plan's usage window and this project's daily token limit.
  */
 export class StatusBar {
   private readonly item = vscode.window.createStatusBarItem('kvali.status', vscode.StatusBarAlignment.Left, -10);
   private readonly limitItem = vscode.window.createStatusBarItem('kvali.limits', vscode.StatusBarAlignment.Left, -11);
-  private readonly awakeItem = vscode.window.createStatusBarItem('kvali.awake', vscode.StatusBarAlignment.Left, -12);
+  private readonly budgetItem = vscode.window.createStatusBarItem('kvali.budget', vscode.StatusBarAlignment.Left, -12);
+  private readonly awakeItem = vscode.window.createStatusBarItem('kvali.awake', vscode.StatusBarAlignment.Left, -13);
 
   constructor() {
     this.item.name = 'Kvali';
     this.item.command = 'kvali.show';
     this.limitItem.name = 'Kvali: plan limits';
     this.limitItem.command = 'kvali.show';
+    this.budgetItem.name = 'Kvali: daily token limit';
+    this.budgetItem.command = 'kvali.show';
     this.awakeItem.name = 'Kvali: keeping the computer awake';
     this.awakeItem.text = '$(coffee)';
     this.awakeItem.tooltip = 'Kvali keeps this computer awake while an agent works, and lets it sleep a minute after the last one stops. Click to change (kvali.keepAwake).';
@@ -54,9 +61,11 @@ export class StatusBar {
     if (!enabled) {
       this.item.hide();
       this.limitItem.hide();
+      this.budgetItem.hide();
       return;
     }
     this.updateLimits(snapshot);
+    this.updateBudget(snapshot, roots);
     const now = Date.now();
     const inWs = (s: AgentSession) => roots.some((r) => pathWithin(s.projectPath, r));
     const ws = snapshot.sessions.filter(inWs);
@@ -119,7 +128,7 @@ export class StatusBar {
     const md = new vscode.MarkdownString(undefined, true);
     md.supportThemeIcons = true;
     if (!sessions.length) {
-      md.appendMarkdown('**Kvali** — no agent sessions yet. Start Claude Code, Codex, Gemini CLI, Antigravity, Copilot, Cline, Roo Code, Kilo Code or OpenCode.');
+      md.appendMarkdown('**Kvali** — no agent sessions yet. Start Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, Cline, Roo Code, Kilo Code, OpenCode, Qwen Code or Aider.');
       return md;
     }
     md.appendMarkdown(`**Kvali** — ${workspace ? 'this workspace' : 'recent sessions'}\n\n`);
@@ -138,6 +147,23 @@ export class StatusBar {
     }
     md.appendMarkdown('_Click to open the Agents view_');
     return md;
+  }
+
+  /** Shown once 80% of today's limit of an open project is used; the fullest one, when several are open. */
+  private updateBudget(snapshot: Snapshot, roots: readonly string[]): void {
+    const b = roots
+      .map((r) => budgetFor(r, snapshot.budgets))
+      .filter((x) => x !== undefined && budgetLevel(x) !== 'ok')
+      .sort((x, y) => budgetPercent(y!) - budgetPercent(x!))[0];
+    if (!b) {
+      this.budgetItem.hide();
+      return;
+    }
+    const over = budgetLevel(b) === 'over';
+    this.budgetItem.text = over ? '$(warning) Daily token limit reached' : `$(dashboard) ${budgetPercent(b)}% of today's token limit`;
+    this.budgetItem.backgroundColor = over ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+    this.budgetItem.tooltip = budgetText(b);
+    this.budgetItem.show();
   }
 
   /** Shown while a window runs out before it resets, or is 80% used; hidden otherwise. */
@@ -171,6 +197,7 @@ export class StatusBar {
   dispose(): void {
     this.item.dispose();
     this.limitItem.dispose();
+    this.budgetItem.dispose();
     this.awakeItem.dispose();
   }
 }

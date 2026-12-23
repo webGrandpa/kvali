@@ -27,7 +27,7 @@ import { addTokens, emptyTokens, progressOf, totalTokens } from '../model.ts';
 import { findGitRoot, listDir, readHeadSafe, readJsonSafe, statSafe } from '../util/fs.ts';
 import { JsonlTail } from '../util/jsonl.ts';
 import { TaskTimer } from '../util/task-timer.ts';
-import { contentText, errorMessage, firstLine, stripInjectedTags, summarizeCommand, truncate } from '../util/text.ts';
+import { contentText, errorMessage, firstLine, inFolder, stripInjectedTags, summarizeCommand, truncate } from '../util/text.ts';
 import { addTaskDone, addWork, dayKey, parseTime } from '../util/time.ts';
 import { LimitBook, claudeWindowLabel, type AgentLimits } from '../limits.ts';
 import { LoopWatch, loopKey } from '../util/loop-watch.ts';
@@ -316,12 +316,6 @@ function normStatus(s: unknown): TaskStatus {
   }
 }
 
-function rel(file: unknown, cwd: string | undefined): string | undefined {
-  if (typeof file !== 'string') return undefined;
-  if (cwd && file.startsWith(cwd + path.sep)) return file.slice(cwd.length + 1);
-  return file;
-}
-
 export function describeClaudeTool(name: string, input: Record<string, unknown>, cwd: string | undefined, at: number): Activity {
   switch (name) {
     case 'Bash':
@@ -335,7 +329,7 @@ export function describeClaudeTool(name: string, input: Record<string, unknown>,
     case 'Edit':
     case 'MultiEdit':
     case 'NotebookEdit':
-      return { kind: 'tool', label: name, detail: rel(input.file_path ?? input.notebook_path, cwd), startedAt: at };
+      return { kind: 'tool', label: name, detail: inFolder(input.file_path ?? input.notebook_path, cwd), startedAt: at };
     case 'Grep':
     case 'Glob':
       return { kind: 'tool', label: name, detail: typeof input.pattern === 'string' ? truncate(input.pattern, 60) : undefined, startedAt: at };

@@ -6,8 +6,8 @@
  *    under one of the terminals.
  * 2. Another window that has the session's project open: that window is brought to the front
  *    (opening a folder that is already open focuses its window) and asked to do step 1.
- * 3. An agent that lives in an editor panel (Cline, Roo Code, Kilo Code, Copilot Chat, the
- *    Claude Code and Codex extensions): its panel, when that extension is installed here.
+ * 3. An agent that lives in an editor panel (Cline, Roo Code, Kilo Code, Copilot Chat, Cursor's
+ *    own chat, the Claude Code, Codex and Qwen Code extensions): its panel, when it is here.
  */
 import * as vscode from 'vscode';
 import { pathWithin, type AgentId, type AgentSession } from '@kvali/core';
@@ -21,16 +21,21 @@ export const AGENT_PANEL: Partial<Record<AgentId, string[]>> = {
   cline: ['claude-dev.SidebarProvider.focus', 'cline.focusChatInput'],
   'roo-code': ['roo-cline.SidebarProvider.focus', 'roo-cline.focusInput'],
   'kilo-code': ['kilo-code.SidebarProvider.focus'],
+  cursor: ['composer.focusComposer'],
 };
 
 /**
  * Commands that open one session's own chat, given its id. The Claude Code extension's
  * "Open in New Tab" (`claude-vscode.editor.open`) takes a session id: it shows that session's
- * tab, or opens the session again when its tab was closed.
+ * tab, or opens the session again when its tab was closed. Cursor's shows the chat in its agent
+ * pane.
  */
 export const SESSION_PANEL: Partial<Record<AgentId, string>> = {
   'claude-code': 'claude-vscode.editor.open',
+  cursor: 'composer.openComposer',
 };
+/** What such a command takes after the id. */
+const SESSION_PANEL_ARGS: Partial<Record<AgentId, unknown[]>> = { cursor: [{ view: 'pane' }] };
 
 /** The editor extensions an agent comes as: their own views are its panel too. */
 export const AGENT_EXTENSIONS: Partial<Record<AgentId, string[]>> = {
@@ -40,6 +45,7 @@ export const AGENT_EXTENSIONS: Partial<Record<AgentId, string[]>> = {
   cline: ['saoudrizwan.claude-dev'],
   'roo-code': ['rooveterinaryinc.roo-cline'],
   'kilo-code': ['kilocode.kilo-code'],
+  'qwen-code': ['qwenlm.qwen-code-vscode-ide-companion'],
 };
 
 export type JumpResult = 'terminal' | 'window' | 'panel' | 'none';
@@ -73,7 +79,8 @@ export async function findTerminal(
   const candidates: { t: vscode.Terminal; proc: Proc }[] = [];
   for (const x of shells) {
     // The topmost matching process per chain: a wrapper and the binary it starts are one agent.
-    const procs = descendants(kids, x.pid).filter((p) => sig.test(p.args));
+    // A terminal opened for the agent alone (a task, a profile, `exec`) runs it as its own process.
+    const procs = [...(table.has(x.pid) ? [table.get(x.pid)!] : []), ...descendants(kids, x.pid)].filter((p) => sig.test(p.args));
     for (const p of procs) if (!procs.some((q) => q.pid === p.ppid)) candidates.push({ t: x.t, proc: p });
   }
   if (!candidates.length) return undefined;
@@ -136,7 +143,7 @@ async function panelHere(s: AgentSession): Promise<boolean> {
   // A session of an agent's editor extension: its own chat, open or closed.
   const open = SESSION_PANEL[s.agent];
   if (open && s.host === 'editor' && SAFE_ID.test(s.id) && (await vscode.commands.getCommands(true)).includes(open)) {
-    await vscode.commands.executeCommand(open, s.id);
+    await vscode.commands.executeCommand(open, s.id, ...(SESSION_PANEL_ARGS[s.agent] ?? []));
     return true;
   }
   const cmd = await panelCommand(s.agent);

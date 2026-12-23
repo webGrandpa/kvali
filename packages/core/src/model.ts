@@ -12,7 +12,10 @@ export type AgentId =
   | 'claude-code'
   | 'codex'
   | 'gemini-cli'
+  | 'qwen-code'
   | 'antigravity'
+  | 'cursor'
+  | 'aider'
   | 'cline'
   | 'roo-code'
   | 'kilo-code'
@@ -213,11 +216,25 @@ export interface AgentSession {
   sources: string[];
 }
 
+/** A project's daily token limit and what its agents used of it today (see budget.ts). */
+export interface BudgetUse {
+  /** The project's folder. */
+  path: string;
+  /** Tokens a day, as the person chose. */
+  limit: number;
+  /** Tokens used today in that folder. */
+  used: number;
+  /** Which day that is, in local time: `YYYY-MM-DD`. */
+  day: string;
+}
+
 export interface Snapshot {
   generatedAt: number;
   sessions: AgentSession[];
   /** Plan limits, account-wide, per agent that reports them (Claude Code through Kvali's plugin, Codex). */
   limits?: AgentLimits[];
+  /** The projects with a daily token limit. */
+  budgets?: BudgetUse[];
   /** Per-agent errors, surfaced in the UI instead of crashing it. */
   errors: { agent: AgentId; message: string }[];
   /**

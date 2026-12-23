@@ -2,6 +2,7 @@ import type { AgentLimits } from './limits.ts';
 import type { AgentId, AgentSession } from './model.ts';
 import type { Pricing } from './pricing.ts';
 import { JsonlTail } from './util/jsonl.ts';
+import type { RunningCommands } from './util/running.ts';
 
 const reported = new Set<string>();
 
@@ -40,6 +41,8 @@ export interface AdapterContext {
   pricing: Pricing;
   /** Directory where the hook hub stores live per-session state (`~/.kvali/live`). */
   liveDir: string;
+  /** Tells whether a command an agent asked to run has begun, where its files do not. */
+  running: RunningCommands;
   log(message: string): void;
 }
 

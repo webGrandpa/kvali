@@ -7,10 +7,11 @@
  *   kvali hooks install|uninstall|status    manage Claude Code hooks
  *   kvali protocol [dir]       add the progress protocol to <dir>/AGENTS.md
  *   kvali phone                notifications on your phone (ntfy, Telegram, Discord)
+ *   kvali budget               a daily token limit per project
  *   kvali watch                no dashboard: hooks and phone notifications only
  *   kvali week                 the last seven days, to share
  */
-import { lstat, writeFile } from 'node:fs/promises';
+import { lstat, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -19,6 +20,12 @@ import {
   DEFAULT_HOOK_PORT,
   Engine,
   HookHub,
+  budgetFor,
+  budgetLevel,
+  budgetPercent,
+  fmtTokenLimit,
+  parseTokenLimit,
+  setBudget,
   KeepAwake,
   STATUS_LABEL,
   agentsWorking,
@@ -83,7 +90,7 @@ import {
   secureKvaliHome,
 } from '@kvali/core';
 
-const VERSION = '0.7.11';
+const VERSION = '0.8.0';
 
 interface Options {
   json: boolean;
@@ -247,6 +254,7 @@ Usage
   kvali phone telegram [off]  notifications from a Telegram bot of your own (asks for its token)
   kvali phone discord [off]   notifications in a Discord channel (asks for its webhook URL)
   kvali watch                 run without a dashboard: hooks and phone notifications (e.g. in the background)
+  kvali budget [dir] [2M|off] a daily token limit for a project: Kvali warns at 80% and at 100% (no arguments: today's use)
   kvali week [--svg [file]]   your agents' last seven days, a post to share them, and the card as SVG
 
 Options
@@ -259,7 +267,7 @@ Options
   --keep-awake                keep this computer awake while an agent works, on mains power (--keep-awake=always: on battery too)
   --no-color
   kvali phone options: --server <url> (self-hosted ntfy)  --token <token>  --private (no project or step names)
-                              --events needs-you,done,steps,actions,error,stuck,limits (what to hear about)  --done-after <seconds> (shortest task worth a notification; 0: every task)  --no-steps`;
+                              --events needs-you,done,steps,actions,error,stuck,limits,budget (what to hear about)  --done-after <seconds> (shortest task worth a notification; 0: every task)  --no-steps`;
 
 function fail(msg: string): never {
   console.error(`kvali: ${msg}`);
@@ -342,6 +350,9 @@ function agentTag(s: AgentSession, c: ReturnType<typeof paint>): string {
     'roo-code': c.magenta,
     'kilo-code': c.yellow,
     opencode: c.green,
+    cursor: c.blue,
+    'qwen-code': c.magenta,
+    aider: c.green,
   };
   return (colors[s.agent] ?? c.cyan)(s.agentLabel.padEnd(12).slice(0, 12));
 }
@@ -373,15 +384,17 @@ export function render(snap: Snapshot, opts: Options, width = process.stdout.col
 
   if (sessions.length === 0) {
     lines.push('', c.gray(`No agent sessions in the last ${opts.windowHours}h${opts.project ? ` under ${opts.project}` : ''}.`));
-    lines.push(c.gray('Start Claude Code, Codex, Gemini CLI, Antigravity, Copilot, Cline, Roo Code, Kilo Code or OpenCode and sessions appear here automatically.'));
-    lines.push(c.gray('Other agents (Cursor, Windsurf, Aider, …): run `kvali protocol` in your repo to add the AGENTS.md progress protocol.'));
+    lines.push(c.gray('Start Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, Cline, Roo Code, Kilo Code, OpenCode, Qwen Code or Aider and sessions appear here automatically.'));
+    lines.push(c.gray('Other agents (Windsurf, Amp, …): run `kvali protocol` in your repo to add the AGENTS.md progress protocol.'));
   }
 
   const barWidth = 14;
   for (const g of groupByProject(sessions, roots, now)) {
     lines.push('');
     const usage = g.today.tokens ? c.gray(`  today ${fmtTokens(g.today.tokens)}${g.today.costUsd ? ` · API value ${fmtUsd(g.today.costUsd)}` : ''}`) : '';
-    lines.push(`${c.bold(c.inverse(` ${g.name} `))}${c.gray(g.path ? `  ${g.path.replace(os.homedir(), '~')}` : '')}${usage}`);
+    const b = budgetFor(g.path, snap.budgets);
+    const limit = b ? `  ${{ ok: c.gray, near: c.yellow, over: c.red }[budgetLevel(b)](`${budgetPercent(b)}% of today's ${fmtTokenLimit(b.limit)} limit`)}` : '';
+    lines.push(`${c.bold(c.inverse(` ${g.name} `))}${c.gray(g.path ? `  ${g.path.replace(os.homedir(), '~')}` : '')}${usage}${limit}`);
     for (const s of g.sessions) {
       const p = progressOf(s.tasks);
       const prog = p.total
@@ -480,6 +493,45 @@ async function week(opts: Options, svgFile: string | undefined): Promise<void> {
   }
 }
 
+/** The project a folder belongs to: its git repository, or the folder itself outside one. */
+async function projectRoot(dir: string): Promise<string> {
+  for (let d = dir; ; d = path.dirname(d)) {
+    if (await lstat(path.join(d, '.git')).catch(() => undefined)) return d;
+    if (path.dirname(d) === d) return dir;
+  }
+}
+
+/** `kvali budget [dir] [2M|off]`: sets or removes a project's daily token limit, or shows today's use of each. */
+async function budget(args: string[], opts: Options): Promise<void> {
+  const c = paint(opts.color);
+  const value = args.at(-1);
+  const off = value === 'off';
+  const tokens = value === undefined || off ? undefined : parseTokenLimit(value);
+  const isValue = off || tokens !== undefined;
+  if (args.length > (isValue ? 2 : 1)) fail('kvali budget takes a folder and a limit, e.g. `kvali budget . 2M` or `kvali budget off`');
+  if (args.length && !isValue && !(await lstat(value!).catch(() => undefined))) fail(`"${value}" is neither a folder nor a limit (2M, 500k, off)`);
+  const given = isValue ? args.at(-2) : value;
+  const dir = given !== undefined ? path.resolve(given) : (opts.project ?? (await projectRoot(process.cwd())));
+  if (tokens !== undefined && !(await stat(dir).catch(() => undefined))?.isDirectory()) fail(`${dir} is not a folder`);
+  if (isValue) await setBudget(opts.home, dir, tokens);
+
+  const snap = await makeEngine(opts).tick();
+  const own = budgetFor(dir, snap.budgets);
+  if (off) return void console.log(own ? `${dir} has no limit of its own now; the one of ${own.path} covers it.` : `No daily token limit for ${dir}.`);
+  const shown = args.length || opts.project ? [own].filter((b) => b !== undefined) : (snap.budgets ?? []);
+  if (!shown.length) {
+    console.log(`No daily token limit ${args.length || opts.project ? `for ${dir}` : 'is set'}. Set one with \`kvali budget 2M\` in the project.`);
+    return;
+  }
+  const width = Math.max(...shown.map((b) => b.path.replace(opts.home, '~').length));
+  for (const b of shown) {
+    const color = { ok: c.green, near: c.yellow, over: c.red }[budgetLevel(b)];
+    const cells = Math.min(20, Math.round((b.used / b.limit) * 20));
+    console.log(`${b.path.replace(opts.home, '~').padEnd(width)}  ${color('█'.repeat(cells))}${c.gray('░'.repeat(20 - cells))}  ${color(`${budgetPercent(b)}%`)} of ${fmtTokenLimit(b.limit)} today ${c.gray(`(${fmtTokens(b.used)} used)`)}`);
+  }
+  if (isValue) console.log(c.gray('Kvali warns at 80% and at 100%: in the editor, and on your phone while `kvali watch` or an editor runs. It never stops an agent.'));
+}
+
 async function hooks(sub: string | undefined, opts: Options): Promise<void> {
   const file = claudeSettingsPath(opts.home);
   if (sub === 'install') {
@@ -522,6 +574,7 @@ function phoneEventsText(cfg: PhoneConfig): string {
     error: 'errors',
     stuck: 'an agent gone silent or going in circles',
     limits: 'a plan limit running out',
+    budget: "a project's daily token limit (kvali budget)",
   };
   return cfg.events.length ? PHONE_EVENTS.filter((e) => cfg.events.includes(e)).map((e) => words[e]).join(', ') : 'nothing (no event chosen)';
 }
@@ -630,7 +683,9 @@ async function phone(sub: string | undefined, opts: Options, arg?: string): Prom
       c.bold('Kvali → your phone'),
       '',
       '  1. Install the free ntfy app (iPhone or Android): https://ntfy.sh',
-      `  2. Android: scan this code. iPhone: in ntfy tap + and enter the topic${self ? ` (server ${cfg.server})` : ''}.`,
+      "  2. Android: scan this code with the phone's camera.",
+      `  3. iPhone, or when the code opens a web search: in ntfy tap +, put the topic below in Topic name,`,
+      self ? `     tick Use another server and enter ${cfg.server}, and tap Subscribe.` : '     leave Use another server unticked, and tap Subscribe.',
       '',
       qrTerminal(subscribeLink({ server: cfg.server, topic }), opts.color),
       '',
@@ -644,7 +699,7 @@ async function phone(sub: string | undefined, opts: Options, arg?: string): Prom
     [
       '',
       `  You will hear about: ${phoneEventsText(cfg)}.`,
-      '  Choose with --events needs-you,done,steps,actions,error,stuck,limits and --done-after <seconds>.',
+      '  Choose with --events needs-you,done,steps,actions,error,stuck,limits,budget and --done-after <seconds>.',
       '  They are sent while Kvali runs: the editor extension, `kvali`, or `kvali watch` in the background.',
       "  Kvali's Claude Code plugin sends them for its own sessions by itself.",
       `  ${c.gray('Also on Telegram or Discord: kvali phone telegram · kvali phone discord')}`,
@@ -670,23 +725,27 @@ async function main(): Promise<void> {
   if (cmd[0] === 'setup') {
     if (cmd[1] === 'off') {
       await removeSetup(opts.home, process.env);
-      console.log("Removed Kvali's Claude Code plugin, hooks and planning rules.");
+      console.log("Removed Kvali's Claude Code plugin, its hooks in Claude Code, Codex and Gemini CLI, its planning rules, and the plan tools it had turned on in Codex, Gemini CLI and Qwen Code.");
       return;
     }
     const d = await detectAgents(opts.home, process.env);
     const changes = setupChanges(d);
-    if (!changes.length) fail('no supported agent found (~/.claude, ~/.codex, ~/.gemini)');
+    if (!changes.length) fail('no supported agent found (~/.claude, ~/.codex, ~/.gemini, ~/.qwen)');
     // The Claude Code plugin ships next to this file (dist/claude-plugin).
     const pluginDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'claude-plugin');
-    const r = await applySetup(opts.home, process.env, opts.port, d, { pluginDir });
+    // Typing `kvali setup` is the consent: it lists what it changed, and `kvali setup off` undoes it.
+    const r = await applySetup(opts.home, process.env, opts.port, d, { pluginDir, extras: true });
     const lines = changes.map((c) => `  • ${c}`);
     if (r.claude === 'plugin') lines.push('  Claude Code: new sessions show the Kvali pane; type /reload-plugins in sessions already open.');
     if (r.claude === 'hooks') lines.push(`  Claude Code: connected through hooks instead${r.claudeNote ? ` (${r.claudeNote})` : ''}.`);
+    if (r.extras?.changed.some((x) => x.agent === 'codex' && x.what === 'hooks')) lines.push("  Codex: a new session asks you to review Kvali's hooks (or type /hooks); trust them, and Kvali knows when Codex waits for your approval.");
+    for (const f of r.extras?.failed ?? []) lines.push(`  ${f.label}: its settings are left as they are. ${f.reason}`);
     console.log(['Kvali is on:', ...lines, 'Undo with `kvali setup off`.'].join('\n'));
     return;
   }
   if (cmd[0] === 'phone') return phone(cmd[1], opts, cmd[2]);
   if (cmd[0] === 'watch') return watch(opts);
+  if (cmd[0] === 'budget') return budget(cmd.slice(1), opts);
   if (cmd[0] === 'week') return week(opts, opts.svg);
   if (cmd[0] === 'plan-rule') {
     for (const r of await addGlobalPlanRule(opts.home, process.env)) console.log(`${r.agent}: ${r.result} (${r.file})`);

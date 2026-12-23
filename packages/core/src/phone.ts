@@ -11,10 +11,11 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
-import { fmtAbout, fmtClock, fmtDuration, fmtEta, fmtTokens, planEta, projectName, sessionTokens } from './format.ts';
+import { BudgetWatch, budgetLevel, budgetPercent, fmtTokenLimit } from './budget.ts';
+import { kvaliConfigFile, readKvaliConfig, updateKvaliConfig } from './config-file.ts';
+import { fmtAbout, fmtClock, fmtDuration, fmtEta, fmtTokens, fmtWhen, planEta, projectName, sessionTokens } from './format.ts';
 import type { AgentLimits } from './limits.ts';
-import { currentTask, progressOf, type AgentSession, type RateLimitWindow, type SessionStatus, type Snapshot } from './model.ts';
-import { writeFileSafely } from './util/files.ts';
+import { currentTask, progressOf, type AgentSession, type BudgetUse, type RateLimitWindow, type SessionStatus, type Snapshot } from './model.ts';
 import { cleanText, lookupTable } from './util/text.ts';
 
 /**
@@ -25,20 +26,21 @@ import { cleanText, lookupTable } from './util/text.ts';
  * - `actions`: what the agent is doing right now, in that same live notification.
  * - `error`, `stuck`: an error stopped the agent; it went silent, stopped responding or goes in circles.
  * - `limits`: a plan's usage window will run out before it resets, or is 90% used.
+ * - `budget`: a project used 80%, then all, of the daily token limit the person gave it.
  */
-export type PhoneEvent = 'needs-you' | 'done' | 'error' | 'stuck' | 'steps' | 'actions' | 'limits';
-export const PHONE_EVENTS: readonly PhoneEvent[] = ['needs-you', 'done', 'steps', 'actions', 'error', 'stuck', 'limits'];
+export type PhoneEvent = 'needs-you' | 'done' | 'error' | 'stuck' | 'steps' | 'actions' | 'limits' | 'budget';
+export const PHONE_EVENTS: readonly PhoneEvent[] = ['needs-you', 'done', 'steps', 'actions', 'error', 'stuck', 'limits', 'budget'];
 /**
  * Progress (`steps`) is on: it is one silent notification per task that each finished step
  * updates in place (Android; the iPhone app lists each update, silently) and the task's end
  * replaces.
  */
-export const DEFAULT_PHONE_EVENTS: PhoneEvent[] = ['needs-you', 'done', 'error', 'stuck', 'steps', 'limits'];
+export const DEFAULT_PHONE_EVENTS: PhoneEvent[] = ['needs-you', 'done', 'error', 'stuck', 'steps', 'limits', 'budget'];
 /** Kvali 0.5 saved this list as its default, before progress existed: it reads as today's default. */
 const DEFAULT_EVENTS_V1: readonly PhoneEvent[] = ['needs-you', 'done', 'error', 'stuck'];
 /** Kvali 0.6 saved this one, before limits: it reads as today's default too. */
 const DEFAULT_EVENTS_V2: readonly PhoneEvent[] = ['needs-you', 'done', 'error', 'stuck', 'steps'];
-const PHONE_CONFIG_VERSION = 3;
+const PHONE_CONFIG_VERSION = 4;
 export const DEFAULT_NTFY_SERVER = 'https://ntfy.sh';
 /** A task's end is pushed when it worked at least this long (seconds), unless the person chose otherwise. */
 export const DEFAULT_DONE_AFTER_SEC = 120;
@@ -77,8 +79,6 @@ export interface PhoneConfig {
   doneAfterSec?: number;
 }
 
-export const kvaliConfigFile = (home: string): string => path.join(home, '.kvali', 'config.json');
-
 const TOPIC_RE = /^[A-Za-z0-9_-]{1,64}$/;
 export const TELEGRAM_TOKEN_RE = /^\d{5,15}:[A-Za-z0-9_-]{30,64}$/;
 export const DISCORD_WEBHOOK_RE = /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webhooks\/\d{5,25}\/[A-Za-z0-9_-]{20,120}$/;
@@ -109,6 +109,8 @@ export function normalizePhoneConfig(raw: unknown): PhoneConfig | undefined {
     : [...DEFAULT_PHONE_EVENTS];
   const same = (list: readonly PhoneEvent[]) => events.length === list.length && list.every((e) => events.includes(e));
   if ((r.v === undefined && same(DEFAULT_EVENTS_V1)) || (r.v === 2 && same(DEFAULT_EVENTS_V2))) events = [...DEFAULT_PHONE_EVENTS];
+  // A list saved before daily limits existed says nothing against them, and whoever sets one wants the word.
+  else if (!(typeof r.v === 'number' && r.v >= 4) && !events.includes('budget')) events.push('budget');
   const doneAfterSec =
     typeof r.doneAfter === 'number' && Number.isFinite(r.doneAfter) && r.doneAfter >= 0 ? Math.min(Math.round(r.doneAfter), 86_400) : DEFAULT_DONE_AFTER_SEC;
   return {
@@ -124,58 +126,26 @@ export function normalizePhoneConfig(raw: unknown): PhoneConfig | undefined {
 }
 
 export async function readPhoneConfig(home: string): Promise<PhoneConfig | undefined> {
-  try {
-    const all = JSON.parse(await fsp.readFile(kvaliConfigFile(home), 'utf8')) as Record<string, unknown> | null;
-    return normalizePhoneConfig(all?.phone);
-  } catch {
-    return undefined;
-  }
+  return normalizePhoneConfig((await readKvaliConfig(home)).phone);
 }
 
-/**
- * Saves the phone setup, or removes it with `undefined`, keeping the rest of the file.
- * The file is the owner's alone: it may hold an access token.
- */
+/** Saves the phone setup, or removes it with `undefined`, keeping the rest of the file. */
 export async function writePhoneConfig(home: string, cfg: PhoneConfig | undefined): Promise<void> {
-  const file = kvaliConfigFile(home);
-  let all: Record<string, unknown> = {};
-  try {
-    const parsed = JSON.parse(await fsp.readFile(file, 'utf8'));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) all = parsed;
-  } catch {
-    // new file
-  }
-  if (cfg)
-    all.phone = {
-      v: PHONE_CONFIG_VERSION,
-      server: cfg.server,
-      ...(cfg.topic ? { topic: cfg.topic } : {}),
-      ...(cfg.token ? { token: cfg.token } : {}),
-      ...(cfg.telegram ? { telegram: cfg.telegram } : {}),
-      ...(cfg.discord ? { discord: cfg.discord } : {}),
-      events: cfg.events,
-      details: cfg.details,
-      doneAfter: cfg.doneAfterSec ?? DEFAULT_DONE_AFTER_SEC,
-    };
-  else delete all.phone;
-  await fsp.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  await writeFileSafely(file, `${JSON.stringify(all, null, 2)}\n`, 0o600);
-}
-
-/** Sets one top-level option in ~/.kvali/config.json (read by the CLI and the Claude Code plugin), keeping the rest. */
-export async function setKvaliOption(home: string, key: 'autoPlan', value: boolean): Promise<void> {
-  const file = kvaliConfigFile(home);
-  let all: Record<string, unknown> = {};
-  try {
-    const parsed = JSON.parse(await fsp.readFile(file, 'utf8'));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) all = parsed;
-  } catch {
-    // new file
-  }
-  if (all[key] === value) return;
-  all[key] = value;
-  await fsp.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  await writeFileSafely(file, `${JSON.stringify(all, null, 2)}\n`, 0o600);
+  await updateKvaliConfig(home, (all) => {
+    if (cfg)
+      all.phone = {
+        v: PHONE_CONFIG_VERSION,
+        server: cfg.server,
+        ...(cfg.topic ? { topic: cfg.topic } : {}),
+        ...(cfg.token ? { token: cfg.token } : {}),
+        ...(cfg.telegram ? { telegram: cfg.telegram } : {}),
+        ...(cfg.discord ? { discord: cfg.discord } : {}),
+        events: cfg.events,
+        details: cfg.details,
+        doneAfter: cfg.doneAfterSec ?? DEFAULT_DONE_AFTER_SEC,
+      };
+    else delete all.phone;
+  });
 }
 
 /**
@@ -292,6 +262,7 @@ const EVENT_COLOR: Record<PhoneEvent, number> = {
   error: 0xf85149,
   stuck: 0xdb6d28,
   limits: 0xd29922,
+  budget: 0xd29922,
 };
 
 const escapeHtml = (t: string): string => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -551,6 +522,14 @@ function clip(text: string, max: number): string {
   return one.length <= max ? one : `${one.slice(0, max - 1).trimEnd()}…`;
 }
 
+/**
+ * An error as it may leave the computer. Aider's history lies in the project, where a repository
+ * can bring one along: only the kind of its error is sent ("RateLimitError"), not its words.
+ */
+function pushError(s: Pick<AgentSession, 'agent'>, text: string): string {
+  return s.agent === 'aider' ? (/^[A-Za-z][\w.]{0,60}/.exec(text)?.[0] ?? 'An error') : text;
+}
+
 type Kind = 'needs-you' | 'error' | 'finished' | 'paused' | 'gone' | 'trouble' | 'quiet' | 'loop' | 'step';
 
 /** Approvals said by their kind: the command, file or address an agent names stays on the computer. */
@@ -613,6 +592,16 @@ export function formatPush(
   const planLine = p.total ? `${p.done}/${p.total} tasks${details && stepName ? ` · ${clip(stepName, 80)}` : ''}` : undefined;
   const title = details && !s.titleFromPrompt ? clip(s.title, 120) : undefined;
   const lines = (...xs: (string | undefined)[]) => xs.filter(Boolean).join('\n');
+  if ((kind === 'finished' || kind === 'paused') && s.limitStop) {
+    const { limit, resetsAt } = s.limitStop;
+    return {
+      event: 'done',
+      title: `${agent} stopped at the ${limit}${where}`,
+      message: lines(resetsAt !== undefined ? `It resets at ${fmtWhen(resetsAt, extra.now ?? Date.now())}` : 'It goes on once the limit resets', title, planLine ? `Stopped at ${planLine}` : undefined),
+      priority: 4,
+      tags: ['hourglass'],
+    };
+  }
   switch (kind) {
     case 'needs-you':
       return {
@@ -627,7 +616,7 @@ export function formatPush(
       return {
         event: 'error',
         title: `${agent} stopped with an error${where}`,
-        message: lines(details ? clip(s.statusDetail ?? 'The turn ended with an error', 200) : 'The turn ended with an error', title, planLine),
+        message: lines(details && s.statusDetail ? clip(pushError(s, s.statusDetail), 200) : 'The turn ended with an error', title, planLine),
         priority: 4,
         tags: ['x'],
       };
@@ -660,7 +649,7 @@ export function formatPush(
       return {
         event: 'stuck',
         title: `${agent}: connection or API problem${where}`,
-        message: lines(`${details && t ? clip(t.message, 160) : 'The agent keeps retrying'}${retry}`, title),
+        message: lines(`${details && t ? clip(pushError(s, t.message), 160) : 'The agent keeps retrying'}${retry}`, title),
         priority: 3,
         tags: ['warning'],
       };
@@ -730,6 +719,19 @@ export function limitPush(l: Pick<AgentLimits, 'agentLabel'>, w: RateLimitWindow
     title: `${l.agentLabel}: ${w.label} limit ${used}`,
     message: reset ? `${reset[0]!.toUpperCase()}${reset.slice(1)}.` : 'Most of this usage window is used.',
     priority: 3,
+    tags: ['warning'],
+  };
+}
+
+/** A project close to its daily token limit, or past it. Without details it is "a project". */
+export function budgetPush(b: BudgetUse, details: boolean): PhonePush {
+  const name = details ? projectName(b.path) : 'A project';
+  const over = budgetLevel(b) === 'over';
+  return {
+    event: 'budget',
+    title: over ? `${name}: today's token limit reached` : `${name}: ${budgetPercent(b)}% of today's token limit`,
+    message: `${fmtTokens(b.used)} of ${fmtTokenLimit(b.limit)} tokens used today.${over ? ' Its agents keep running.' : ''}`,
+    priority: over ? 4 : 3,
     tags: ['warning'],
   };
 }
@@ -808,6 +810,7 @@ export class PushPlanner {
   private readonly tracks = new Map<string, Track>();
   /** Usage windows seen (agent, label, reset), and whether each was pushed. */
   private readonly limitsSeen = new Map<string, boolean>();
+  private readonly budgets = new BudgetWatch();
   private readonly now: () => number;
   private readonly startedAt: number;
   private readonly minWorkMs: number;
@@ -954,6 +957,7 @@ export class PushPlanner {
     }
     for (const k of [...this.tracks.keys()]) if (!seen.has(k)) this.tracks.delete(k);
     out.push(...this.observeLimits(snapshot.limits, now, want('limits')));
+    for (const b of this.budgets.observe(snapshot.budgets)) if (want('budget')) out.push(budgetPush(b, cfg.details));
     return out;
   }
 

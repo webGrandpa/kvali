@@ -126,6 +126,9 @@ export function pathWithin(child: string | undefined, parent: string): boolean {
   return c === p || c.startsWith(p + '/');
 }
 
+/** The same folder, however it is written: `C:\\work` and `c:/work/`. */
+export const samePath = (a: string, b: string): boolean => norm(a) === norm(b);
+
 export function projectName(p: string | undefined): string {
   if (!p) return 'Other';
   const parts = norm(p).split('/').filter(Boolean);
@@ -142,6 +145,9 @@ export function redactPaths(text: string, home?: string): string {
   const t = home && home.length > 1 ? text.split(home).join('~') : text;
   return t.replace(/(?:[A-Za-z]:|~)?(?:[\\/][^\s\\/'"`<>|:]+){2,}[\\/]?/g, '<path>').replace(/(^|[\s'"`(])~(?=$|[\s'"`:)])/g, '$1<path>');
 }
+
+/** Whether a session's file is one to open and read: not a database (OpenCode's, Cursor's). */
+export const isReadableSource = (file: string | undefined): file is string => !!file && !/\.(?:db|vscdb|sqlite)$/i.test(file);
 
 export interface ProjectGroup {
   /** Workspace root or session cwd; `undefined` for sessions without a known project. */
@@ -212,4 +218,22 @@ export function sessionTodayTokens(s: AgentSession, now: number): number | undef
 function dayKeyLocal(ms: number): string {
   const d = new Date(ms);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/**
+ * Why a session without a plan will not show one, as its agent is set up here: its plan tool is off
+ * (`off`), it only has an experimental one that is off (`experimental`), or it keeps no plan at all
+ * (`none`). `toolsOff`: the agents whose plan tool is not turned on (`planToolsOff`).
+ */
+export function noPlanReason(s: Pick<AgentSession, 'agent' | 'agentVersion' | 'model'>, toolsOff: readonly string[]): 'off' | 'experimental' | 'none' | undefined {
+  if (s.agent === 'aider') return 'none';
+  if (!toolsOff.includes(s.agent)) return undefined;
+  if (s.agent === 'qwen-code') return 'off';
+  if (s.agent === 'codex') {
+    // On by default before Codex 0.152.
+    const v = /^(\d+)\.(\d+)/.exec(s.agentVersion ?? '');
+    return v && (Number(v[1]) > 0 || Number(v[2]) >= 152) ? 'off' : undefined;
+  }
+  // Gemini 2 models have `write_todos`.
+  return s.agent === 'gemini-cli' && /^gemini-(?!2\b)/.test(s.model ?? '') ? 'experimental' : undefined;
 }

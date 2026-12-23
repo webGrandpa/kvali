@@ -73,9 +73,9 @@ test('phone setup: an unguessable topic, saved owner-only next to other settings
 
   // Kvali 0.5's default (no progress) reads as today's default; a list saved since is kept as it is.
   writeText(file, JSON.stringify({ phone: { topic: 'kvali-t', events: ['needs-you', 'done', 'error', 'stuck'] } }));
-  assert.deepEqual((await readPhoneConfig(home))?.events, ['needs-you', 'done', 'error', 'stuck', 'steps', 'limits']);
+  assert.deepEqual((await readPhoneConfig(home))?.events, ['needs-you', 'done', 'error', 'stuck', 'steps', 'limits', 'budget']);
   await writePhoneConfig(home, { server: 'https://ntfy.sh', topic: 'kvali-t', events: ['needs-you', 'done', 'error', 'stuck'], details: true });
-  assert.equal(JSON.parse(readFileSync(file, 'utf8')).phone.v, 3);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).phone.v, 4);
   assert.deepEqual((await readPhoneConfig(home))?.events, ['needs-you', 'done', 'error', 'stuck'], 'progress turned off stays off');
 
   // The person's choices: live actions, and every finished task whatever its length.
@@ -453,7 +453,7 @@ test('PhoneNotifier: a finished turn reaches the phone though nothing changes af
   await engine.tick();
   await notifier.tick();
   assert.equal(engine.snapshot.sessions[0]!.status, 'working');
-  assert.deepEqual(notifier.config?.events, ['needs-you', 'done', 'error', 'stuck', 'steps', 'limits']);
+  assert.deepEqual(notifier.config?.events, ['needs-you', 'done', 'error', 'stuck', 'steps', 'limits', 'budget']);
 
   appendJsonl(file, [reply(150_000, 'b', { type: 'text', text: 'Done: the checkout page is refactored.' }, 'end_turn')]);
   clock.advance(1_000);

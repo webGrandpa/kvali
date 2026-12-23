@@ -2,25 +2,35 @@ import { render } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   STATUS_LABEL,
+  budgetFor,
+  budgetLevel,
+  budgetPercent,
+  budgetText,
   currentTask,
   fmtAbout,
   fmtAgo,
   fmtClock,
   fmtDuration,
   fmtEta,
+  fmtTokenLimit,
   fmtTokens,
   fmtUsd,
   fmtWhen,
   groupByProject,
+  isReadableSource,
+  noPlanReason,
   pathWithin,
   planEta,
   progressOf,
+  projectName,
   qrMatrix,
+  samePath,
   sessionTodayTokens,
   sessionTokens,
   todayUsage,
   type AgentLimits,
   type AgentSession,
+  type BudgetUse,
   type Progress,
   type ProjectGroup,
   type SessionStatus,
@@ -102,8 +112,15 @@ function ProgressBar({ p, moving, eta, typicalMs }: { p: Progress; moving: boole
 }
 
 /** Shown while an agent works without a plan: an indeterminate bar plus how many steps this turn took. */
-function NoPlanBar({ s, now, autoPlans }: { s: AgentSession; now: number; autoPlans: boolean }) {
+/** Whether agents are asked to keep plans, and the agents that cannot: their plan tool is off here. */
+interface Plans {
+  auto: boolean;
+  toolsOff: readonly string[];
+}
+
+function NoPlanBar({ s, now, plans }: { s: AgentSession; now: number; plans: Plans }) {
   const steps = s.turn?.steps ?? 0;
+  const reason = noPlanReason(s, plans.toolsOff);
   return (
     <>
       <div class="progress">
@@ -118,7 +135,18 @@ function NoPlanBar({ s, now, autoPlans }: { s: AgentSession; now: number; autoPl
         </span>
       </div>
       <div class="noplan">
-        {autoPlans ? (
+        {reason === 'none' ? (
+          <span class="muted">{s.agentLabel} keeps no plan, so there is no %.</span>
+        ) : reason ? (
+          <>
+            <span class="muted">
+              {reason === 'off' ? `${s.agentLabel}'s plan tool is off, so there is no %.` : `Gemini 3 keeps a plan only with ${s.agentLabel}'s experimental task tracker.`}
+            </span>
+            <button class="link" title="New sessions then keep a plan. Kvali: Turn Off undoes it" onClick={() => post({ type: 'planTool', agent: s.agent })}>
+              Turn it on
+            </button>
+          </>
+        ) : plans.auto ? (
           <span class="muted">% appears as soon as the agent writes its plan.</span>
         ) : (
           <>
@@ -346,7 +374,7 @@ function Card({
   expanded,
   onToggle,
   showCost,
-  autoPlans,
+  plans,
   continueAt,
 }: {
   s: AgentSession;
@@ -354,7 +382,7 @@ function Card({
   expanded: boolean;
   onToggle: () => void;
   showCost: boolean;
-  autoPlans: boolean;
+  plans: Plans;
   /** Kvali continues this session at this time (after its limit resets). */
   continueAt?: number;
 }) {
@@ -368,11 +396,12 @@ function Card({
   // Stale cards say it in the liveness line instead ("No output for 45m and nothing is running").
   const showDetail = !!s.statusDetail && !working && s.status !== 'stale';
   // Stopped by a plan's limit: Continue picks the work up again, now or once the limit resets.
-  const limited = s.agent === 'claude-code' && !!s.limitStop && !working;
-  const canResume = (s.agent === 'claude-code' || s.agent === 'codex') && !working && s.status !== 'waiting' && !limited;
+  const resumes = (s.agent === 'claude-code' || s.agent === 'codex') && !working;
+  const limited = resumes && !!s.limitStop;
+  const canResume = resumes && s.status !== 'waiting' && !limited;
   // Kvali can take you to agents that run in a terminal or an editor panel.
   const canGoTo = s.agent !== 'progress-file' && s.agent !== 'antigravity' && s.host !== 'app';
-  const transcript = s.sources[0] && !/\.db$/i.test(s.sources[0]) ? s.sources[0] : undefined;
+  const transcript = isReadableSource(s.sources[0]) ? s.sources[0] : undefined;
   // A session that works or waits for you stays: it is the one you want to see.
   const canHide = !working && s.status !== 'waiting';
 
@@ -413,7 +442,7 @@ function Card({
       {p.total > 0 ? (
         <ProgressBar p={p} moving={working} eta={working ? planEta(s, now) : undefined} typicalMs={s.current?.typicalMs} />
       ) : (
-        working && <NoPlanBar s={s} now={now} autoPlans={autoPlans} />
+        working && <NoPlanBar s={s} now={now} plans={plans} />
       )}
 
       {(working || s.status === 'stale') && <NowPanel s={s} step={step} now={now} />}
@@ -456,7 +485,7 @@ function Card({
         )}
         <span class="spacer" />
         {limited && continueAt === undefined && (
-          <button class="link strong" title="Continue: Claude picks up where it stopped, now or once the limit resets" onClick={() => post({ type: 'continue', key: s.key })}>
+          <button class="link strong" title={`Continue: ${s.agent === 'claude-code' ? 'Claude' : s.agentLabel} picks up where it stopped, now or once the limit resets`} onClick={() => post({ type: 'continue', key: s.key })}>
             Continue
           </button>
         )}
@@ -482,21 +511,42 @@ function Card({
   );
 }
 
+/** A project's daily token limit and today's use of it, in the whole folder it was set for. */
+function BudgetLine({ b, folder }: { b: BudgetUse; folder: string | undefined }) {
+  const level = budgetLevel(b);
+  const limit = fmtTokenLimit(b.limit);
+  return (
+    <div class={`budget ${level}`} title={budgetText(b)}>
+      <Meter value={budgetPercent(b)} label="Daily token limit used" />
+      <span class="small">
+        {level === 'over' ? `Today's ${limit} limit is reached` : `${budgetPercent(b)}% of today's ${limit} limit`}
+        {(!folder || !samePath(b.path, folder)) && <span class="muted"> · {projectName(b.path)}</span>}
+      </span>
+      <button class="link" title="Change this limit, or remove it" onClick={() => post({ type: 'setBudget', path: b.path })}>
+        Change
+      </button>
+    </div>
+  );
+}
+
 function Group({
   g,
+  budget,
   now,
   ui,
   setUi,
   showCost,
-  autoPlans,
+  plans,
   scheduled,
 }: {
   g: ProjectGroup;
+  /** The daily token limit that covers the project. */
+  budget: BudgetUse | undefined;
   now: number;
   ui: UiState;
   setUi: (u: UiState) => void;
   showCost: boolean;
-  autoPlans: boolean;
+  plans: Plans;
   scheduled: Record<string, number>;
 }) {
   const id = g.path ?? '';
@@ -506,6 +556,9 @@ function Group({
   // Finished sessions ("Idle", "Done") a project's one click hides; another × hides any that isn't running.
   const finished = g.sessions.filter((s) => s.status === 'idle' || s.status === 'done');
   const toggle = () => setUi({ ...ui, collapsed: open ? [...ui.collapsed, id] : ui.collapsed.filter((c) => c !== id) });
+  const hides = finished.length >= 2;
+  // Offered where you work; for any other project, beside "Hide finished" or with the command.
+  const limits = !!g.path && !budget && (g.inWorkspace || hides);
   return (
     <section class="group">
       <button class="group-head" aria-expanded={open} title={g.path} onClick={toggle}>
@@ -515,7 +568,7 @@ function Group({
             <span class="name">{g.name}</span>
             {g.inWorkspace && <span class="badge">this workspace</span>}
             {waiting > 0 && <span class="badge wait">{waiting} waiting</span>}
-            {active > 0 && <span class="badge live">{active} active</span>}
+            {active > 0 && <span class="badge busy">{active} active</span>}
           </span>
           <span class="muted small group-sub">
             {g.sessions.length} session{g.sessions.length === 1 ? '' : 's'}
@@ -524,11 +577,20 @@ function Group({
           </span>
         </span>
       </button>
-      {open && finished.length >= 2 && (
+      {budget && <BudgetLine b={budget} folder={g.path} />}
+      {open && (hides || limits) && (
         <div class="group-tools">
-          <button class="link" title="Hide this project's finished sessions until they are active again" onClick={() => post({ type: 'dismiss', keys: finished.map((s) => s.key) })}>
-            Hide {finished.length} finished
-          </button>
+          {limits && (
+            <button class="link quiet" title="Choose how many tokens a day this project may use: Kvali tells you at 80% and at 100%" onClick={() => post({ type: 'setBudget', path: g.path! })}>
+              Set a daily limit
+            </button>
+          )}
+          <span class="spacer" />
+          {hides && (
+            <button class="link" title="Hide this project's finished sessions until they are active again" onClick={() => post({ type: 'dismiss', keys: finished.map((s) => s.key) })}>
+              Hide {finished.length} finished
+            </button>
+          )}
         </div>
       )}
       {open &&
@@ -538,7 +600,7 @@ function Group({
             s={s}
             now={now}
             showCost={showCost}
-            autoPlans={autoPlans}
+            plans={plans}
             continueAt={scheduled[s.key]}
             expanded={ui.expanded.includes(s.key)}
             onToggle={() =>
@@ -614,10 +676,10 @@ function Empty({ hours, scope }: { hours: number; scope: Scope }) {
         No agent activity in the last {hours}h{scope === 'workspace' ? ' in this workspace' : ''}.
       </p>
       <p>
-        Start <b>Claude Code</b>, <b>Codex</b>, <b>Gemini CLI</b>, <b>Antigravity</b>, <b>Copilot</b>, <b>Cline</b>, <b>Roo Code</b>, <b>Kilo Code</b> or{' '}
-        <b>OpenCode</b>. Sessions, their plan and token usage appear here automatically.
+        Start <b>Claude Code</b>, <b>Codex</b>, <b>Cursor</b>, <b>Gemini CLI</b>, <b>Antigravity</b>, <b>Copilot</b>, <b>Cline</b>, <b>Roo Code</b>, <b>Kilo Code</b>,{' '}
+        <b>OpenCode</b>, <b>Qwen Code</b> or <b>Aider</b>. Sessions, their plan and token usage appear here automatically.
       </p>
-      <p>Using Cursor, Windsurf or another agent? Ask it to report progress through AGENTS.md:</p>
+      <p>Using Windsurf or another agent? Ask it to report progress through AGENTS.md:</p>
       <button class="btn" onClick={() => post({ type: 'command', command: 'kvali.addProgressProtocol' })}>
         Add progress protocol
       </button>
@@ -667,6 +729,7 @@ const PHONE_CHOICES: { event: string; label: string; hint?: string }[] = [
   { event: 'error', label: 'An error stopped the agent' },
   { event: 'stuck', label: 'The agent went silent, stopped responding or goes in circles' },
   { event: 'limits', label: 'A plan limit will run out before it resets' },
+  { event: 'budget', label: 'A project nears or reaches its daily token limit' },
 ];
 const DONE_AFTER: [number, string][] = [
   [0, 'any length'],
@@ -696,14 +759,28 @@ function PhoneCard({ phone }: { phone: PhoneView }) {
               Install the free <b>ntfy</b> app (iPhone or Android).
             </li>
             <li>
-              <b>Android:</b> scan the code. <b>iPhone:</b> in ntfy tap <b>+</b> and enter the topic below{self ? <> with server <code>{phone.server}</code></> : null}.
+              <b>Android:</b> scan the code with the phone's camera.
+            </li>
+            <li>
+              <b>iPhone</b>, or when the code opens a web search: in ntfy tap <b>+</b>, put the topic below in <b>Topic name</b>,{' '}
+              {self ? (
+                <>
+                  tick <b>Use another server</b> and enter <code>{phone.server}</code>,
+                </>
+              ) : (
+                <>
+                  leave <b>Use another server</b> unticked,
+                </>
+              )}{' '}
+              and tap <b>Subscribe</b>.
             </li>
           </ol>
           <div class="qr-wrap">
             <Qr text={phone.link} />
           </div>
           <p class="topic">
-            <code>{phone.topic}</code>{' '}
+            <span class="muted small">Topic name</span>
+            <code class="topic-name">{phone.topic}</code>
             <button class="link" onClick={() => post({ type: 'copy', text: phone.topic! })}>
               Copy
             </button>
@@ -850,7 +927,7 @@ function App() {
   const today = todayUsage(inScope, now);
   // In "Workspace", a session elsewhere that waits for you is still worth a line.
   const waitingElsewhere = st.scope === 'workspace' ? st.snapshot.sessions.filter((s) => s.status === 'waiting' && !inWs(s)).length : 0;
-  const autoPlans = st.setup === 'on';
+  const plans = { auto: st.setup === 'on', toolsOff: st.planToolsOff };
   const needsRepair = st.setup === 'on' && st.detected.includes('Claude Code') && st.claudeMode === 'none';
 
   return (
@@ -924,7 +1001,7 @@ function App() {
       {groups.length === 0 && hidden.length === 0 ? (
         <Empty hours={st.activeWindowHours} scope={st.scope} />
       ) : (
-        groups.map((g) => <Group key={g.path ?? ''} g={g} now={now} ui={ui} setUi={setUi} showCost={st.showCost} autoPlans={autoPlans} scheduled={st.scheduled ?? {}} />)
+        groups.map((g) => <Group key={g.path ?? ''} g={g} budget={budgetFor(g.path, st.snapshot.budgets)} now={now} ui={ui} setUi={setUi} showCost={st.showCost} plans={plans} scheduled={st.scheduled ?? {}} />)
       )}
 
       {groups.length > 0 && (

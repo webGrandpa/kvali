@@ -25,6 +25,10 @@ export interface LiveEvent {
   notificationType?: string;
   message?: string;
   toolName?: string;
+  /** Codex's subagent the event comes from; `sessionId` is the session it works for. */
+  agentId?: string;
+  /** The plan Codex's `update_plan` set. */
+  plan?: { step: string; status: string }[];
   cwd?: string;
   transcriptPath?: string;
   at: number;
@@ -45,17 +49,38 @@ function str(v: unknown, max = 500): string | undefined {
   return typeof v === 'string' && v ? v.slice(0, max) : undefined;
 }
 
-/** Maps an agent's raw hook payload onto `LiveEvent`. Never stores prompts or tool inputs. */
+/** What a Gemini CLI permission notification is about: `exec`, `edit`, `info` or an MCP tool. */
+function geminiTool(details: unknown): string | undefined {
+  const d = details && typeof details === 'object' ? (details as Record<string, unknown>) : {};
+  if (d.type === 'exec') return 'Bash';
+  if (d.type === 'mcp') return `mcp__${str(d.serverName, 60) ?? 'mcp'}__${str(d.toolName, 60) ?? 'tool'}`;
+  return str(d.type, 40);
+}
+
+/** The steps of a plan Codex reports, and nothing else of the call. */
+function codexPlan(input: unknown): LiveEvent['plan'] {
+  const plan = (input as { plan?: unknown } | null | undefined)?.plan;
+  if (!Array.isArray(plan)) return undefined;
+  return plan.slice(0, 200).map((x: { step?: unknown; status?: unknown } | null) => ({ step: str(x?.step) ?? '', status: str(x?.status, 20) ?? 'pending' }));
+}
+
+/** Maps an agent's raw hook payload onto `LiveEvent`. Never stores prompts or tool inputs, a plan's steps apart. */
 export function normalizeHookPayload(agent: string, body: Record<string, unknown>, now = Date.now()): LiveEvent | undefined {
   const sessionId = str(body.session_id ?? body.sessionId, 200);
   if (!sessionId || !SAFE_ID.test(sessionId) || sessionId.includes('..')) return undefined;
   const event = str(body.hook_event_name ?? body.hookEventName ?? body.event, 64) ?? 'unknown';
+  const agentId = agent === 'codex' ? str(body.agent_id, 200) : undefined;
+  if (agentId && (!SAFE_ID.test(agentId) || agentId.includes('..'))) return undefined;
+  const plan = agent === 'codex' && event === 'PostToolUse' && body.tool_name === 'update_plan' ? codexPlan(body.tool_input) : undefined;
   return {
     sessionId,
     event,
+    ...(agentId && { agentId }),
+    ...(plan && { plan }),
     notificationType: str(body.notification_type ?? body.notificationType, 64),
-    message: event === 'Notification' || event === 'StopFailure' ? str(body.message ?? body.error, 300) : undefined,
-    toolName: str(body.tool_name, 120),
+    // Gemini CLI's message can name the file or command: only the kind of approval is kept.
+    message: agent !== 'gemini-cli' && (event === 'Notification' || event === 'StopFailure') ? str(body.message ?? body.error, 300) : undefined,
+    toolName: str(body.tool_name, 120) ?? (agent === 'gemini-cli' ? geminiTool(body.details) : undefined),
     cwd: str(body.cwd, 1000),
     transcriptPath: str(body.transcript_path, 1000),
     at: now,
@@ -191,8 +216,11 @@ export class HookHub {
   private async store(agent: string, ev: LiveEvent): Promise<void> {
     const dir = path.join(this.opts.liveDir, agent);
     await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+    // Codex names the session in a subagent's events too: they are kept under the subagent. A plan has
+    // a file of its own, so that it does not take an open prompt's place.
+    const name = `${ev.agentId ?? ev.sessionId}${ev.plan ? '.plan' : ''}.json`;
     // Folders and messages of your sessions: readable by you only.
-    await writeFileSafely(path.join(dir, `${ev.sessionId}.json`), JSON.stringify(ev), 0o600);
+    await writeFileSafely(path.join(dir, name), JSON.stringify(ev), 0o600);
   }
 }
 

@@ -1,8 +1,8 @@
 {
   "name": "@kvali/core",
-  "version": "0.7.11",
+  "version": "0.8.0",
   "private": true,
-  "description": "Editor-agnostic engine that reads local AI coding agent sessions (Claude Code, Codex, Gemini CLI, Antigravity, Copilot, Cline, Roo Code, Kilo Code, OpenCode, progress files) and normalizes progress, tokens and cost.",
+  "description": "Editor-agnostic engine that reads local AI coding agent sessions (Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Copilot, Cline, Roo Code, Kilo Code, OpenCode, Qwen Code, Aider, progress files) and normalizes progress, tokens and cost.",
   "license": "MIT",
   "type": "module",
   "exports": {
